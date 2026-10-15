@@ -1,0 +1,5 @@
+﻿# Ignore archives
+*.zip
+
+# Ignore .zhanlu directory
+.zhanlu/

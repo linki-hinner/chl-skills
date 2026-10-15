@@ -1,0 +1,123 @@
+---
+name: multi-agent-workflow
+description: 主agent-编码agent-测试agent循环的多agent工作流，以 spec/tickets/测试报告文档为交接。
+---
+
+# multi-agent-workflow
+
+三角色循环工作流：**主 agent**（Hermes 本体）用既有的方案打磨与拆票 skill 产出文档链（ADR/glossary → spec → tickets），然后驱动 **编码 agent**（codex，按 tdd skill 工作）与 **测试 agent**（codex，按 adversarial-testing skill 工作）循环迭代，直到测试通过、无阻塞 Bug，才向用户汇报。主 agent 是唯一与用户对话、唯一做决策的角色；编码与测试 agent 只看文档和代码。
+
+## 角色与技能链
+
+| 角色 | 实现 | 使用 skill | 职责 | 不负责 |
+|---|---|---|---|---|
+| 主 agent | Hermes 本体 | `grill-with-docs` → `to-spec` → `to-tickets` + `verify-gate`（裁决核查） | 打磨方案、产出 spec 与 tickets、派发任务、裁决测试报告、向用户汇报 | 不亲自编码、不亲自写测试逻辑 |
+| 编码 agent | codex CLI | `tdd` + `verify-gate` | 按 ticket 红绿循环编码、过验证门禁、按修复清单修 Bug | 不改 spec/tickets、不自测放行 |
+| 测试 agent | codex CLI | `adversarial-testing` + `verify-gate` | 对编码产出做对抗性测试，产出测试报告 | 不改业务代码 |
+
+**文档链（主 agent 维护，需求唯一出口）：**
+
+```
+grill-with-docs ──→ ADR + 术语表（docs/，编码/测试 agent 必须遵守）
+to-spec        ──→ spec（含 Testing Decisions：预约定测试 seams）
+to-tickets     ──→ tracer-bullet tickets（声明阻塞边，.scratch/<feature>/issues/）
+```
+
+## 工作流
+
+```
+用户 ⇄ 主agent（grill-with-docs 打磨 → to-spec → to-tickets）
+主agent → 编码agent（取一个 ticket，tdd 实现） → 测试agent（adversarial-testing → 报告）
+报告 → 主agent（裁决）
+  ├─ 有阻塞 Bug → 生成修复 ticket → 编码agent → 测试agent → … 循环
+  └─ 通过/无阻塞 → 取下一个 ticket（frontier）或汇报用户
+```
+
+**循环单位 = 一个 ticket**（无阻塞边的一批可合并为一轮）。ticket 完成 = 编码 + 测试通过 + 主 agent 裁决，缺一不算。
+
+**同一个 ticket 的开发与测试 agent 固定配对。** 主 agent 为每个 ticket 指定一个编码 agent 和一个测试 agent，修复循环不换人：测试报告回给开发该 ticket 的那个编码 agent 修改，修改完再交回**同一个**测试 agent 复测——它带着上一轮报告的全部上下文（测过什么、怎么测的、Bug 细节），能验证修复而不是从零重测。复测通过这个 ticket 才关闭；更换任何一侧都须经主 agent 裁决（如配对 agent 不可用），且要在 coding.md / 报告中注明换人及交接上下文。
+
+## 前置条件
+
+- codex CLI 可用：**首次使用或环境变更（换机器/换 provider）先做一次冒烟验证**（见「派发执行纪律」），确认派发通道真实可用后再派长任务；项目有 AGENTS.md 则确认 codex 会读到它。
+- `to-spec` / `to-tickets` 依赖 issue tracker 与 triage 标签配置（`/setup-matt-pocock-skills`）；未配置时用本地文件模式（tickets 落 `.scratch/<feature>/issues/`）。
+- 技能已在两侧安装（Hermes skill 工具 / codex 技能目录）：派发词中直接写"使用/加载 <skill 名>"即可，不传文件路径。
+- 开始前与用户确认：验收标准、迭代上限（默认每个 ticket 3 轮修复、整体超时即停下汇报）。
+
+## 流程
+
+1. **打磨方案（grill-with-docs）。** 与用户持续追问，过程中落 ADR 与术语表。完成标准：关键设计决策均有 ADR，术语表覆盖领域词汇。
+
+2. **产出 spec（to-spec）。** 综合讨论写 spec 并发布（tracker 或本地）。**Testing Decisions 一节是编码/测试的契约**：按 verify-gate 的测试分层铁律写明——交付级 = 集成测试（真实中间件，绑 verify 阶段），迭代级 = 纯逻辑单测（仅纯算法与不可真调的外部引擎可 mock）；Mapper/Service/装配层的 mock 测试不算覆盖。spec 不写具体文件路径和代码片段（会过时）。完成标准：用户确认 spec，ticket 已打 `ready-for-agent`。
+
+3. **拆票（to-tickets）。** 按 tracer-bullet 纵向切片拆票、声明阻塞边，本地模式落 `.scratch/<feature>/issues/<NN>-<slug>.md`，编号即依赖序。完成标准：用户确认拆分粒度与阻塞边。
+
+4. **派发编码 agent。** 每轮取 frontier 上的 ticket（阻塞边全部完成）：
+
+   ```
+   codex exec --sandbox workspace-write "<派发词文件内容>"
+
+   派发词先写入 .scratch/<feature>/prompts/round-<N>-coding-prompt.md，再以其内容启动（写法与启动姿势见「派发执行纪律」）。
+   派发词中写明：使用/加载 tdd 与 verify-gate 两个 skill，宣称完成前必须通过 verify-gate 的交付级门禁（集成测试绑 verify 阶段，需真实中间件容器：docker start mysql redis mq；mock 只许给纯算法与不可真调的外部引擎）并把命令与输出写入本轮 coding.md。
+   ```
+
+   回收后主 agent 核查凭据（按 verify-gate 凭据核查）：确认中间件容器存活后**亲自重跑交付级命令**（Java 项目即 `mvn verify`，需先 `docker start mysql redis mq`）比对退出码，`git diff` 对照 ticket 验收标准，集成测试真实存在且通过（mock 测试不算覆盖），不采信"已完成"自述。
+
+5. **派发测试 agent。** 输入 = spec（验收标准 + Testing Decisions）+ 本轮 coding.md + 代码库：
+
+   ```
+   codex exec --sandbox workspace-write "<派发词文件内容>"
+
+   派发词先写入 .scratch/<feature>/prompts/round-<N>-testing-prompt.md，再以其内容启动（写法与启动姿势见「派发执行纪律」）。
+   派发词中写明：使用/加载 adversarial-testing 与 verify-gate 两个 skill，出具报告前先确认被测代码通过 verify-gate 迭代级验证（构建通过）。
+   ```
+
+   报告落点沿用 adversarial-testing 自己的 `test-runs/` 约定，不另造格式。
+
+6. **主 agent 裁决报告。** 裁决分级：**阻塞 Bug 逐条裁决**——核查证据（重跑命令、看行号）、过滤误报，并对每条做出决策：修、不修（说明理由）、还是降级需求（改 spec）；**非阻塞问题只归档**，记录在案，不进入裁决流程，最终汇报时列出。裁决后：
+   - **有阻塞 Bug 且决策为修** → 由主 agent 生成修复清单（来自报告，标注取舍与理由），随轮派回**开发该 ticket 的同一个编码 agent** 修改；修完后回到第 5 步，仍由**同一个测试 agent** 复测——它带着上一轮报告的上下文验证修复，复测报告落同一 test-runs 会话目录（或新目录并在其中引用上一轮报告）。
+   - **修复升级为正式 ticket 的条件**：修复超出原 ticket 范围——需要改 spec（需求变更）、影响其他 ticket、或改动公共接口。此时按 to-tickets 模板生成 ticket，走完整拆派流程；仅修原 ticket 自身缺陷的，直接用修复清单，不生成 ticket。
+   - **通过/仅非阻塞** → 该 ticket 关闭（非阻塞问题随 ticket 归档），取下一个 ticket。
+   - **报告不合格**（无证据、不可复现）→ 重派测试 agent 并指明缺什么，不带存疑报告进下一轮。
+   - 完成 1 个 ticket 后向用户报一次进度（一句话 + 报告路径），除非用户要求静默；全部 ticket 完成或触发迭代上限时做最终汇报（轮次历史、遗留非阻塞问题、改动清单）。用户确认前不宣称"完成"。
+
+## 派发执行纪律（codex CLI 的启动与监控）
+
+派发命令的具体姿势**以 Hermes 的 `codex` skill 为准**（先 `skill_view` 加载它），本节只记已踩过坑、代价换来的硬约束：
+
+1. **派发词先落文件再启动。** 长派发词（含必读文件、验收清单、收尾要求）不内联在命令行里；写入 `.scratch/<feature>/prompts/round-<N>-<coding|testing>-prompt.md`，启动时用 `"$(cat <prompt 文件>)"` 传入。派发词是文档链的一部分，可追溯、可复跑。
+2. **必须带 PTY 启动。** codex 是交互式终端程序，后台运行不加 `pty=true` 会挂起（表现为长时间无输出、超时或 abandoned）——前台冒烟成功不代表后台不需要 PTY，不要用一次偶然成功推翻这条。正确姿势：
+   ```
+   terminal(command="codex exec --sandbox workspace-write \"$(cat <prompt 文件>)\"",
+            workdir="$PROJ", background=true, pty=true, notify=true)
+   ```
+3. **长任务一律后台 + 主动轮询。** 用 `process_manage`（poll / log）监控，不要前台等待长任务、也不要盲等；需要应答子 agent 提问时用 `process(submit)`（Windows PTY 下回车是 `\r`，不要用裸 `\n`）。
+4. **冒烟先于长派发。** 首次使用或环境变更（换机器、换 provider/认证方式）时，先用一条约 30 秒的小任务验证通道可用；冒烟产物丢弃，不进文档链。codex 走自定义 provider（config.toml 内嵌 bearer token、`requires_openai_auth = false`）时 `codex login status` 显示 Not logged in 不代表不可用，以冒烟结果为准。
+5. **失败信号出现时先核对指南再重试。** 超时、挂起、abandoned、harness 报错，都是"回 skill 查标准姿势"的信号，不是"换个姿势再猜一次"的信号；连续在同一调用方式上失败两次即停下对照 codex skill，禁止绕过 skill 自行发明调用方式。
+
+## 目录约定
+
+```
+$PROJ/
+├── docs/                                   # ADR 与术语表（grill-with-docs 产出）
+├── .scratch/<feature>/
+│   ├── spec.md                             # to-spec 产出（tracker 模式则为链接）
+│   ├── issues/                             # to-tickets 产出：01-xxx.md, 02-xxx.md…
+│   ├── prompts/                            # 每轮派发词（round-<N>-coding/testing-prompt.md，文档链一部分）
+│   ├── rounds/
+│   │   └── round-<N>-coding.md             # 编码agent每轮改动摘要
+│   └── test-runs/                          # adversarial-testing 产出
+│       └── <YYYY-MM-DD>-<名称>/report.md   # 测试报告（每轮一份，裁决唯一依据）
+```
+
+## 规则
+
+- 同一 ticket 的开发与测试 agent 固定配对，修复循环中报告只回给配对的编码 agent、复测只由配对的测试 agent 执行；换人须经主 agent 裁决并注明交接上下文。
+- 需求与变更只经 spec/tickets 文档流转；改需求 = 主 agent 经用户确认后改 spec，不口头传递给子 agent。
+- seams 一经 spec 约定，编码与测试 agent 都不得绕开或私自新增；新增 seam 须回到主 agent、经用户确认。
+- 每份测试报告中阻塞 Bug 须经主 agent 逐条裁决（修/不修/降级需求）后才生效；非阻塞问题归档不裁决。未裁决的报告不能触发下一轮编码。
+- 子 agent 自述一律核查凭据后采信；不得为汇报好看虚构产出。
+- **验证门禁是硬关卡**：ticket 关闭前主 agent 必须按 verify-gate 完成凭据核查（重跑交付级命令 `mvn verify`，含真实中间件上的集成测试）与独立审查；commit 带 `[verified]` 前缀才允许出现在主干。
+- 迭代上限内未通过：停下，如实向用户汇报卡点。
+- 与用户交互（打磨方案、确认 spec/tickets、进度与最终汇报）只由主 agent 进行。
+- 派发 codex 前**必须先加载 `codex` skill 并按其执行**（`skill_view(name='codex')`）；匹配任务而不加载 skill、凭记忆重试失败调用，是已被验证会浪费整轮工作的做法（见「派发执行纪律」）。

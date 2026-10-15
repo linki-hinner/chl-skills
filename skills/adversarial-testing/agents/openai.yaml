@@ -1,0 +1,5 @@
+interface:
+  display_name: "adversarial-testing"
+  short_description: "以找出尽可能多的Bug为目的的对抗性测试，适用端到端、集成、接口或单元测试。"
+policy:
+  allow_implicit_invocation: false
