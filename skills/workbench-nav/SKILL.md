@@ -13,7 +13,7 @@ description: 工作台（F:\Workbench）导航：任何 agent 开工前查地图
 - 需要读写文档、查项目资料、找配置文件时。
 - 不确定某个目录是什么、能不能动时。
 
-**不要用于**：替代项目内的 AGENTS.md / CONTEXT.md（那是项目级规则，本 skill 只管工作台层的导航）；执行具体编码/测试任务（那是 tdd / adversarial-testing / verify-gate 的事）。
+**不要用于**：替代项目内的 AGENTS.md / CONTEXT.md（那是项目级规则，本 skill 只管工作台层的导航）
 
 ## 流程
 
@@ -35,9 +35,18 @@ description: 工作台（F:\Workbench）导航：任何 agent 开工前查地图
 | `F:\Workbench\projects\<名称>\` | 各项目的工作区（文档、上线 SQL、配置） |
 | `F:\Workbench\archive\` | 归档区（只移入不删除） |
 
+## AI 快译前后端对应关系（找前端/后端先看这里）
+
+| 后端仓库（F:\miaoyi\） | 前端仓库（F:\miaoyi\） | 说明 |
+|---|---|---|
+| `translator_mob` | **`translator-h5`** | AI快译对内版移动端：translator-h5 是 translator_mob 的前端（Vue3+Vite）。用户 2026-10-16 指定。 |
+| `translator_backend_external` | `translator-web-external` | 对外 PC 端：前端含术语库管理页面体系（src/views/term/） |
+| `translator_backend` | `translator_web` | 对外后端本体 + 对应前端 |
+
+> 前后端同名规律不成立（mob ↔ h5、backend_external ↔ web-external），别按名字猜；拿不准先回这张表。
+
 ## 规则
 
-- 🔒 **敏感文件不主动读取**（地图中标注的 account.txt、激活码.txt 等）；任务确需读取时先向用户确认。
 - **删除、批量移动、改项目结构 → 必须先问用户**，得到明确许可再动手。
 - 新项目/新文档建在 `F:\Workbench\projects\<名称>\`，禁止在桌面新建。
 - 移动/归档文件后必须同步更新 workbench.md。
@@ -74,6 +83,9 @@ description: 工作台（F:\Workbench）导航：任何 agent 开工前查地图
 
 ### 编码与文件坑
 
-- 源码 UTF-8；PowerShell 5.1 `Set-Content -Encoding UTF8` 会带 BOM 导致 Java 编译失败——写文件用 .NET `WriteAllText` 无 BOM 重写。
+- **PowerShell `ReadAllText` 不带 Encoding 参数 = 按 ANSI/GBK 读 UTF-8 文件**：读到的中文是乱码，后续 `.Replace($old,$new)` 的 old 串永远匹配不上，**且 Replace 匹配失败是静默的**——命令"succeeded"、mtime 更新、内容没变。
+- **PowerShell here-string（bash heredoc 传入）内部是 LF，而源文件是 CRLF**：`$content.Replace($old,$new)` 的 old/new 串里全是 `\n`，对 CRLF 文件匹配失败——同样静默。这是 round-3 ticket 02 代码全部丢失的根因（两处 Replace 均未生效，codex 自述"完成"实为幻觉）。
+- **铁律**：①对源码文件做文本替换不用 PowerShell Replace——直接用完整重写（写整个新文件内容）或 python/sed；②任何写文件动作后**必须读回文件 grep 新内容**确认真的写入了，不能只看命令成功；③ Replace 零命中要当失败处理（写脚本时判断 `$c.Contains($old)`，False 即报错退出）。
+- 源码 UTF-8；写文件用 `[System.IO.File]::WriteAllText($path, $content, [System.Text.UTF8Encoding]::new($false))`（无 BOM）——`Set-Content -Encoding UTF8` 带 BOM 会导致 Java 编译失败。
 - 应用运行日志文件是 GBK，排查日志注意编码。
 - PowerShell 内联命令过长会被 bash 转义搞乱：复杂 PowerShell 逻辑写成 `.ps1` 脚本文件再用 `-File` 执行。

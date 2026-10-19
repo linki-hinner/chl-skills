@@ -46,7 +46,7 @@ to-tickets     ──→ tracer-bullet tickets（声明阻塞边，.scratch/<fea
 
 ## 流程
 
-1. **打磨方案（grill-with-docs）。** 与用户持续追问，过程中落 ADR 与术语表。完成标准：关键设计决策均有 ADR，术语表覆盖领域词汇。
+1. **打磨方案（grill-with-docs）。** 方案设计前先做**现状盘点（三版本都得看）**：同一产品的全部版本仓库都要过一遍——本项目即对内 PC（translator_backend/translator_web）、对外 PC（backend_external/translator-web-external）、移动版（translator_mob/translator-h5）。它们**共用同一个数据库**，任何版本都可能已有相关能力（表、接口、页面、基建）；未盘点就设计方案，会重造已有能力或断言"没有此功能"而出错（2026-10-19 ticket 06 实证：拟做的"运营侧第三方术语库管理"其槽位/MQ 基建在对内 PC 版已有现成实现）。盘点结论落 ADR：各版本已有什么、本次复用/扩展/新做哪个、为什么。然后与用户持续追问，过程中落 ADR 与术语表。完成标准：关键设计决策均有 ADR（含现状盘点），术语表覆盖领域词汇。
 
 2. **产出 spec（to-spec）。** 综合讨论写 spec 并发布（tracker 或本地）。**Testing Decisions 一节是编码/测试的契约**：按 verify-gate 的测试分层铁律写明——交付级 = 集成测试（真实中间件，绑 verify 阶段），迭代级 = 纯逻辑单测（仅纯算法与不可真调的外部引擎可 mock）；Mapper/Service/装配层的 mock 测试不算覆盖。spec 不写具体文件路径和代码片段（会过时）。完成标准：用户确认 spec，ticket 已打 `ready-for-agent`。
 
@@ -108,6 +108,8 @@ $PROJ/
 │   │   └── round-<N>-coding.md             # 编码agent每轮改动摘要
 │   └── test-runs/                          # adversarial-testing 产出
 │       └── <YYYY-MM-DD>-<名称>/report.md   # 测试报告（每轮一份，裁决唯一依据）
+│   └── ACCEPTANCE-<日期>.md                # 验收报告（验收流程见「用户验收」节）
+│   └── acceptance/                         # 用户验收包（验收脚本+操作手册，见「用户验收」节）
 ```
 
 ## 规则
@@ -118,6 +120,20 @@ $PROJ/
 - 每份测试报告中阻塞 Bug 须经主 agent 逐条裁决（修/不修/降级需求）后才生效；非阻塞问题归档不裁决。未裁决的报告不能触发下一轮编码。
 - 子 agent 自述一律核查凭据后采信；不得为汇报好看虚构产出。
 - **验证门禁是硬关卡**：ticket 关闭前主 agent 必须按 verify-gate 完成凭据核查（重跑交付级命令 `mvn verify`，含真实中间件上的集成测试）与独立审查；commit 带 `[verified]` 前缀才允许出现在主干。
+- **集成测试禁自建表**（2026-10-19 验收教训）：本项目 SQL 文件与生产 DDL 不同步，自建库必用落后 DDL。IT 一律连本机开发库 `ydzb`/`ydzb_external`（用户定期从生产同步），数据隔离靠测试专属数据+清理，不靠假 schema；详见 verify-gate「真实库保真铁律」。
 - 迭代上限内未通过：停下，如实向用户汇报卡点。
 - 与用户交互（打磨方案、确认 spec/tickets、进度与最终汇报）只由主 agent 进行。
 - 派发 codex 前**必须先加载 `codex` skill 并按其执行**（`skill_view(name='codex')`）；匹配任务而不加载 skill、凭记忆重试失败调用，是已被验证会浪费整轮工作的做法（见「派发执行纪律」）。
+- **指定 agent 实现形态须遵用户意图**：用户的既定编排是"主 agent（Hermes）+ codex 编码 agent"，Hermes 自带 subagent（delegate_task）不等于 codex；派发编码/测试 agent 前若不确定用哪种，按本 skill 默认走 codex（本机装 codex-cli）。用 subagent 替代须先问用户。
+- **派发前置自检**（一轮派发前 30 秒）：①工单文件路径真实存在；②日志重定向目标目录存在（目标仓库没有 `.scratch` 时先 mkdir，否则 shell 重定向失败、进程静默不启动）；③中间件容器已由主 agent 拉起（codex 沙箱里 `docker start` 可能因权限被拒——"Access is denied"），派发词里明确告知"容器已就绪"；④确认进程真起来了：`tasklist | grep -i codex` + 日志文件有内容，`terminal` 报超时不等于派发失败，以进程与日志为准。
+- **同 feature 多仓库并行派发**：任务相互独立时可并行多个 codex（各自独立日志与产物文件，命名区分仓库，如 round-8-coding-{backend,mob}.md）；工单中写明"互不依赖对方代码、跨仓库只读参考"，避免互等或互改。
+
+## 用户验收（需求闭环的最后一关）
+
+**自动化测试全绿 ≠ 用户验收。** agent 跑的测试是 agent 视角；用户要有掌控感——亲自启动服务、亲自跑流程、亲自 debug 看实现细节。所以每个 feature 交付时，主 agent 除了验收报告，还必须产出**用户验收包**（`.scratch/<feature>/acceptance/`）：
+
+1. **`MANUAL.md` 操作手册**：从零到一的操作步骤（起容器 → 起服务的确切命令 → 每一步的请求/预期响应 → 如何看 MQ/DB 副作用 → 如何 debug 断点建议 → 清理步骤）。目标是用户不看 agent 汇报也能独立走完全程。
+2. **可复跑脚本**：验收用的请求脚本（如 Python/curl 脚本）逐个动作独立成步，可单独执行、可看每步请求与响应原文——不是一坨一跑到底的黑盒。
+3. **观察点清单**：每步对应的 MQ 管理台/Redis/MySQL 里该看什么、预期值是什么，让用户能在基础设施层亲自确认，而不是只看 HTTP 响应。
+4. **debug 入口**：告诉用户关键类/方法/行号（如 GlossaryManageServiceImpl.createGlossary）、本机 IDE 远程调试或本地起服务的姿势，用户想看细节时能直接下断点。
+5. 验收报告（ACCEPTANCE-*.md）只做索引与结论：做了什么、结果如何、遗留什么——**报告是地图，验收包才是用户亲手坐的驾驶座**。
