@@ -5,11 +5,13 @@ description: 自动化测试通过后，为用户准备渐进式、环境就绪�
 
 # user-acceptance
 
+本 skill 是验收包规则的唯一出处；agent-team 的角色补充与关闭写回要求见 `agent-team/references/acceptance.md`。
+
 自动化测试全绿只是 agent 视角的验证；用户验收必须有独立入口。交付前先过 `verify-gate`，再按本 skill 生成验收包。
 
 ## 何时使用
 
-- feature 的自动化测试和主 agent 裁决通过后。
+- feature 的自动化测试和主 agent 裁决通过后（ticket 状态 `test-passed`，待用户验收）。
 - 需要让用户亲手启动/观察真实 HTTP、页面、DB、Redis、MQ 流程时。
 
 ## 硬规则
@@ -62,4 +64,4 @@ description: 自动化测试通过后，为用户准备渐进式、环境就绪�
 5. 详验：分步脚本入口清晰。
 6. 痕迹：正式脚本、证据、一次性工具、token/state 已归位且有说明。
 7. 清理：验收数据/槽位/临时账号状态已写明。
-8. 红线：用户未确认前不宣称“完成”，不 commit。
+8. 红线：用户未确认前不宣称「完成」、不改 `done`；用户确认后把验收结果写入 ticket 的 `## 关闭记录`，再改 `done`，提交带 `[verified]`。

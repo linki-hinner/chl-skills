@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "bootstrap_template": "You are a worker agent. Read the full task instructions at {prompt} and execute them. Work in {workdir}. Do not ask questions. Follow the Worker Protocol section in that file.",
+  "backends": {
+    "codex": {
+      "enabled": true,
+      "version_command": ["codex", "--version"],
+      "command": [
+        "codex", "exec",
+        "-c", "approval_policy=never",
+        "--skip-git-repo-check",
+        "--sandbox", "workspace-write",
+        "--color", "never",
+        "-C", "{workdir}",
+        "-"
+      ],
+      "prompt_mode": "stdin",
+      "session_regex": "session id:\\s*([0-9a-fA-F-]+)",
+      "resume": [
+        "codex", "exec", "resume", "{session}",
+        "--skip-git-repo-check",
+        "-"
+      ]
+    },
+    "opencode": {
+      "enabled": true,
+      "version_command": ["opencode", "--version"],
+      "command": [
+        "opencode", "run",
+        "--dir", "{workdir}",
+        "--format", "json",
+        "--auto",
+        "{bootstrap}"
+      ],
+      "prompt_mode": "bootstrap",
+      "session_json_field": "sessionID",
+      "resume": [
+        "opencode", "run",
+        "--session", "{session}",
+        "--dir", "{workdir}",
+        "--format", "json",
+        "--auto",
+        "{bootstrap}"
+      ]
+    }
+  }
+}
