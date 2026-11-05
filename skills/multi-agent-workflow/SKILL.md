@@ -12,7 +12,7 @@ description: 兼容入口：多 agent 工作流已迁移到 agent-team，本 ski
 | 角色 | 加载 |
 |---|---|
 | 主 agent | `agent-team`（总入口）→ 按阶段读 `references/orchestrator.md`、`references/acceptance.md` |
-| 编码 agent | `tdd` + `verify-gate` |
+| 编码 agent | 内置文档链 + `verify-gate`（先写 1 条红测试，再实现到编译通过） |
 | 测试 agent | `adversarial-testing`（方法论）+ `agent-team/references/testing-agent.md`（角色补充）+ `verify-gate` |
 
 若你是被派发的子 agent，派发词里的验收清单、产物契约与技能名优先；它们应指向 `agent-team` 的目录约定。

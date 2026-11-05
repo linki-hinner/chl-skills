@@ -11,3 +11,4 @@
 5. **提交时序。** 用户确认交付后提交，commit 带 `[verified]`；用户未确认前不宣称完成、不改 `done`。
 6. **清理状态。** 验收库、槽位、临时账号、token、`.state.json` 的清理状态写入验收报告；共享资源余量与释放方式写清楚。
 7. **证据归位。** 正式脚本放 `acceptance/scripts/{quick,detailed}/`；日志/截图放 `test-runs/<日期>/evidence/`；一次性工具放 `test-runs/<日期>/scripts/`，每类配 `README.md` 说明保留理由。
+8. **关闭后复盘。** 用户确认交付后，按 `references/retro.md` 做 15 分钟复盘，只落 1–3 条环境改进；通用教训写回 `agent-team` 的 reference。

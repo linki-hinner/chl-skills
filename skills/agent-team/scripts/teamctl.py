@@ -3,6 +3,8 @@
 
 The host agent only runs shell commands. This script starts a worker in a
 detached process, writes a file-based contract, and reports status as JSON.
+It also exposes the ticket graph (frontier), per-ticket git worktrees, and
+integration merges so the host can run independent tickets in parallel.
 
 Worker contract (in the prompt footer):
   <feature>/rounds/<name>-progress.md   heartbeat + checklist
@@ -10,6 +12,13 @@ Worker contract (in the prompt footer):
   <feature>/prompts/<name>.BLOCKED      blocked, with a question
   <feature>/prompts/<name>.exit.txt     process exit code
   <feature>/rounds/<name>-meta.json     dispatcher metadata
+
+Commands:
+  dispatch/status/wait/collect/kill/list  worker lifecycle
+  frontier                                ready tickets from issues/*.md
+  worktree create/list/remove             one worktree per ticket
+  merge                                   merge worker branch into integration
+  smoke/doctor                            channel and environment checks
 """
 
 from __future__ import annotations
@@ -908,6 +917,423 @@ def cmd_list(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------------------
+# Ticket graph: frontier
+# ---------------------------------------------------------------------------
+
+
+def ticket_field(text: str, label: str) -> str:
+    for pattern in (
+        rf"^\*\*{re.escape(label)}:?\*\*:?\s*(.*)$",
+        rf"^{re.escape(label)}:\s*(.*)$",
+    ):
+        match = re.search(pattern, text, re.M)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
+def split_blockers(raw: str) -> list[str]:
+    if not raw or re.search(r"^(none|无|n/a|immediately)", raw.strip(), re.I):
+        return []
+    parts = re.split(r"[,，、;；]", raw)
+    return [part.strip().strip("`*# ") for part in parts if part.strip().strip("`*# ")]
+
+
+def parse_ticket(path: Path) -> dict[str, Any]:
+    text = read_optional_text(path) or ""
+    title_match = re.search(r"^#\s+(.*)$", text, re.M)
+    number_match = re.match(r"(\d+)", path.stem)
+    blocked_raw = ticket_field(text, "Blocked by")
+    return {
+        "number": number_match.group(1) if number_match else "",
+        "title": title_match.group(1).strip() if title_match else path.stem,
+        "status": ticket_field(text, "Status") or "unknown",
+        "blocked_raw": blocked_raw,
+        "blocked_tokens": split_blockers(blocked_raw),
+        "blocked_by": [],
+        "unresolved": [],
+        "file": path.name,
+        "path": str(path),
+    }
+
+
+def resolve_blocker(token: str, tickets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    cleaned = token.lstrip("#").strip()
+    number = re.match(r"(\d+)", cleaned)
+    if number:
+        for ticket in tickets:
+            if ticket["number"] == number.group(1):
+                return ticket
+    lowered = cleaned.lower()
+    for ticket in tickets:
+        if lowered and (
+            lowered in ticket["title"].lower() or lowered in ticket["file"].lower()
+        ):
+            return ticket
+    return None
+
+
+def compute_frontier(
+    feature_dir: Path, ready_status: str, satisfied: set[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    issues = feature_dir / "issues"
+    if not issues.is_dir():
+        raise TeamctlError(f"issues directory not found: {issues}")
+    tickets = [parse_ticket(path) for path in sorted(issues.glob("*.md"))]
+    warnings: list[dict[str, Any]] = []
+    for ticket in tickets:
+        for token in ticket["blocked_tokens"]:
+            blocker = resolve_blocker(token, tickets)
+            if blocker is None:
+                ticket["unresolved"].append(token)
+                warnings.append({"ticket": ticket["file"], "unresolved": token})
+            else:
+                ticket["blocked_by"].append(
+                    {
+                        "number": blocker["number"],
+                        "status": blocker["status"],
+                        "file": blocker["file"],
+                    }
+                )
+    ready = []
+    for ticket in tickets:
+        if ticket["status"] != ready_status or ticket["unresolved"]:
+            continue
+        if all(blocker["status"] in satisfied for blocker in ticket["blocked_by"]):
+            ready.append(ticket)
+    return ready, warnings
+
+
+def cmd_frontier(args: argparse.Namespace) -> int:
+    feature_dir = Path(args.feature_dir).expanduser().resolve()
+    satisfied = {item.strip() for item in args.satisfied.split(",") if item.strip()}
+    ready, warnings = compute_frontier(feature_dir, args.ready_status, satisfied)
+
+    if args.pick:
+        if not ready:
+            return EXIT_BLOCKED
+        print(ready[0]["path"])
+        return EXIT_OK
+
+    payload = {
+        "feature_dir": str(feature_dir),
+        "ready_status": args.ready_status,
+        "satisfied": sorted(satisfied),
+        "count": len(ready),
+        "frontier": ready,
+        "warnings": warnings,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"frontier: {len(ready)} ready ticket(s)")
+        for ticket in ready:
+            blockers = (
+                ", ".join(
+                    blocker["number"] or blocker["file"]
+                    for blocker in ticket["blocked_by"]
+                )
+                or "-"
+            )
+            print(
+                f"  {ticket['number'] or '??':>3}  {ticket['file']:<32} "
+                f"blocked_by: {blockers}"
+            )
+        for warning in warnings:
+            print(
+                f"  warning: {warning['ticket']} has unresolved blocker "
+                f"{warning['unresolved']!r}"
+            )
+    if args.fail_if_empty and not ready:
+        return EXIT_BLOCKED
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Git worktrees and integration merges
+# ---------------------------------------------------------------------------
+
+
+def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    process = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and process.returncode != 0:
+        detail = (process.stderr or process.stdout or "").strip()
+        raise TeamctlError(
+            f"git {' '.join(args)} failed ({process.returncode}): {detail}"
+        )
+    return process
+
+
+def resolve_repo(repo: str | Path) -> Path:
+    path = Path(repo).expanduser().resolve()
+    if not path.is_dir():
+        raise TeamctlError(f"repo is not a directory: {path}")
+    result = git(path, "rev-parse", "--show-toplevel")
+    return Path(result.stdout.strip()).resolve()
+
+
+def current_branch(repo: Path) -> str:
+    result = git(repo, "rev-parse", "--abbrev-ref", "HEAD", check=False)
+    return result.stdout.strip() or "HEAD"
+
+
+def git_common_dir(repo: Path) -> Path:
+    result = git(
+        repo, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip()).resolve()
+    result = git(repo, "rev-parse", "--git-common-dir")
+    raw = result.stdout.strip()
+    path = Path(raw)
+    return path.resolve() if path.is_absolute() else (repo / path).resolve()
+
+
+def worktree_meta_path(feature_dir: Path, name: str) -> Path:
+    return RunPaths(feature_dir, name).rounds / f"{name}-worktree.json"
+
+
+def cmd_worktree_create(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    feature_dir = Path(args.feature_dir).expanduser().resolve()
+    name = validate_name(args.name)
+    base = args.base or current_branch(repo)
+    branch = args.branch or f"teamctl/{name}"
+    path = (
+        Path(args.path).expanduser().resolve()
+        if args.path
+        else git_common_dir(repo) / "teamctl-worktrees" / name
+    )
+    if path.exists():
+        raise TeamctlError(f"worktree path already exists: {path}")
+
+    branch_exists = (
+        git(
+            repo,
+            "show-ref",
+            "--verify",
+            "--quiet",
+            f"refs/heads/{branch}",
+            check=False,
+        ).returncode
+        == 0
+    )
+    add_args = ["worktree", "add"]
+    if args.force:
+        add_args.append("--force")
+    if branch_exists:
+        add_args += [str(path), branch]
+    else:
+        add_args += ["-b", branch, str(path), base]
+    git(repo, *add_args)
+
+    meta = {
+        "name": name,
+        "repo": str(repo),
+        "path": str(path),
+        "branch": branch,
+        "base": base,
+        "reused_branch": branch_exists,
+        "created_at": utc_now(),
+    }
+    meta_path = worktree_meta_path(feature_dir, name)
+    write_json_atomic(meta_path, meta)
+
+    payload = {"created": True, "meta": str(meta_path), **meta}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"worktree: {path}")
+        print(f"branch:   {branch} (base: {base})")
+        print(f"meta:     {meta_path}")
+    return EXIT_OK
+
+
+def cmd_worktree_list(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    result = git(repo, "worktree", "list", "--porcelain")
+    entries: list[dict[str, Any]] = []
+    current: dict[str, Any] = {}
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        key, _, value = line.partition(" ")
+        if key == "worktree":
+            current["path"] = value
+        elif key == "HEAD":
+            current["head"] = value
+        elif key == "branch":
+            current["branch"] = value.removeprefix("refs/heads/")
+        elif key in {"detached", "bare"}:
+            current[key] = True
+    if current:
+        entries.append(current)
+
+    if args.json:
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+    else:
+        print(f"{'BRANCH':<32} PATH")
+        for entry in entries:
+            print(f"{entry.get('branch') or '-':<32} {entry.get('path')}")
+    return EXIT_OK
+
+
+def cmd_worktree_remove(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    feature_dir = Path(args.feature_dir).expanduser().resolve()
+    name = validate_name(args.name)
+    meta_path = worktree_meta_path(feature_dir, name)
+    meta = read_json(meta_path) if meta_path.exists() else {}
+    path = Path(args.path).expanduser().resolve() if args.path else meta.get("path")
+    branch = args.branch or meta.get("branch")
+    if not path:
+        raise TeamctlError(
+            f"no worktree path for {name!r}; pass --path or create it first"
+        )
+
+    remove_args = ["worktree", "remove"]
+    if args.force:
+        remove_args.append("--force")
+    remove_args.append(str(path))
+    git(repo, *remove_args)
+    if args.delete_branch and branch:
+        git(repo, "branch", "-D", str(branch))
+    if meta_path.exists():
+        meta_path.unlink()
+    print(f"removed worktree: {path}")
+    if args.delete_branch and branch:
+        print(f"deleted branch: {branch}")
+    return EXIT_OK
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    feature_dir = Path(args.feature_dir).expanduser().resolve()
+    name = validate_name(args.name)
+    meta_path = worktree_meta_path(feature_dir, name)
+    meta = read_json(meta_path) if meta_path.exists() else {}
+    branch = args.branch or meta.get("branch")
+    if not branch:
+        raise TeamctlError(
+            f"no branch for {name!r}; pass --branch or create the worktree first"
+        )
+
+    into = args.into or current_branch(repo)
+    if current_branch(repo) != into:
+        if not args.switch:
+            raise TeamctlError(
+                f"repo is on {current_branch(repo)!r}, not {into!r}; "
+                "pass --switch or check out the integration branch first"
+            )
+        git(repo, "switch", into)
+
+    if not args.allow_dirty:
+        # Ignore untracked files: feature docs live under .scratch/ and are
+        # usually untracked. Tracked modifications are the real merge hazard.
+        dirty = git(repo, "status", "--porcelain", "--untracked-files=no").stdout.strip()
+        if dirty:
+            raise TeamctlError(
+                "working tree has tracked changes; commit/stash first or pass --allow-dirty"
+            )
+
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    if args.dry_run:
+        payload = {
+            "dry_run": True,
+            "repo": str(repo),
+            "branch": branch,
+            "into": into,
+            "head": before,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else payload)
+        return EXIT_OK
+
+    message = args.message or f"Merge {branch} into {into}"
+    merge_args = ["merge"]
+    merge_args.append("--ff-only" if args.ff_only else "--no-ff")
+    merge_args += ["-m", message, str(branch)]
+    result = git(repo, *merge_args, check=False)
+
+    conflicts: list[str] = []
+    if result.returncode != 0:
+        conflicts = [
+            line
+            for line in git(
+                repo, "diff", "--name-only", "--diff-filter=U", check=False
+            ).stdout.splitlines()
+            if line.strip()
+        ]
+        if args.abort_on_conflict:
+            git(repo, "merge", "--abort", check=False)
+        payload = {
+            "ok": False,
+            "repo": str(repo),
+            "branch": branch,
+            "into": into,
+            "conflicts": conflicts,
+            "aborted": bool(args.abort_on_conflict),
+            "output": (result.stdout or "") + (result.stderr or ""),
+        }
+        merge_meta = feature_dir / "rounds" / f"{name}-merge.json"
+        write_json_atomic(merge_meta, payload)
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else payload)
+        return EXIT_FAILED
+
+    after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    check_ok: bool | None = None
+    check_output = ""
+    if args.check:
+        process = subprocess.run(
+            args.check,
+            cwd=str(repo),
+            shell=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        check_ok = process.returncode == 0
+        check_output = (process.stdout or "") + (process.stderr or "")
+        if not check_ok and args.abort_on_fail:
+            git(repo, "reset", "--hard", before)
+
+    payload = {
+        "ok": check_ok is not False,
+        "repo": str(repo),
+        "branch": branch,
+        "into": into,
+        "before": before,
+        "after": after,
+        "message": message,
+        "check": args.check,
+        "check_ok": check_ok,
+        "check_output_tail": "\n".join(check_output.splitlines()[-40:]),
+        "reverted": bool(check_ok is False and args.abort_on_fail),
+    }
+    merge_meta = feature_dir / "rounds" / f"{name}-merge.json"
+    write_json_atomic(merge_meta, payload)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"merged: {branch} -> {into}")
+        print(f"before: {before}")
+        print(f"after:  {after}")
+        if check_ok is not None:
+            print(f"check:  {'PASS' if check_ok else 'FAIL'}")
+        print(f"meta:   {merge_meta}")
+    return EXIT_OK if payload["ok"] else EXIT_FAILED
+
+
 def run_version(command: list[str], timeout: float = 10.0) -> str:
     try:
         process = subprocess.run(
@@ -1124,6 +1550,58 @@ def build_parser() -> argparse.ArgumentParser:
     list_cmd.add_argument("--heartbeat-timeout", type=float, default=900.0)
     list_cmd.add_argument("--json", action="store_true")
 
+    frontier = sub.add_parser("frontier", help="list ready tickets from the issue graph")
+    frontier.add_argument("--feature-dir", required=True)
+    frontier.add_argument("--ready-status", default="ready-for-agent")
+    frontier.add_argument(
+        "--satisfied", default="done,test-passed", help="comma-separated unblocking statuses"
+    )
+    frontier.add_argument("--pick", action="store_true", help="print one ready ticket path")
+    frontier.add_argument("--fail-if-empty", action="store_true")
+    frontier.add_argument("--json", action="store_true")
+
+    worktree = sub.add_parser("worktree", help="create/list/remove git worktrees")
+    worktree_sub = worktree.add_subparsers(dest="worktree_command", required=True)
+
+    wt_create = worktree_sub.add_parser("create")
+    wt_create.add_argument("--repo", required=True)
+    wt_create.add_argument("--feature-dir", required=True)
+    wt_create.add_argument("--name", required=True)
+    wt_create.add_argument("--base", default=None)
+    wt_create.add_argument("--branch", default=None)
+    wt_create.add_argument("--path", default=None)
+    wt_create.add_argument("--force", action="store_true")
+    wt_create.add_argument("--json", action="store_true")
+
+    wt_list = worktree_sub.add_parser("list")
+    wt_list.add_argument("--repo", required=True)
+    wt_list.add_argument("--json", action="store_true")
+
+    wt_remove = worktree_sub.add_parser("remove")
+    wt_remove.add_argument("--repo", required=True)
+    wt_remove.add_argument("--feature-dir", required=True)
+    wt_remove.add_argument("--name", required=True)
+    wt_remove.add_argument("--path", default=None)
+    wt_remove.add_argument("--branch", default=None)
+    wt_remove.add_argument("--force", action="store_true")
+    wt_remove.add_argument("--delete-branch", action="store_true")
+
+    merge = sub.add_parser("merge", help="merge a worker branch into an integration branch")
+    merge.add_argument("--repo", required=True)
+    merge.add_argument("--feature-dir", required=True)
+    merge.add_argument("--name", required=True)
+    merge.add_argument("--branch", default=None)
+    merge.add_argument("--into", default=None)
+    merge.add_argument("--message", default=None)
+    merge.add_argument("--check", default=None, help="command to run after merge")
+    merge.add_argument("--switch", action="store_true")
+    merge.add_argument("--allow-dirty", action="store_true")
+    merge.add_argument("--ff-only", action="store_true")
+    merge.add_argument("--abort-on-conflict", action="store_true")
+    merge.add_argument("--abort-on-fail", action="store_true")
+    merge.add_argument("--dry-run", action="store_true")
+    merge.add_argument("--json", action="store_true")
+
     smoke = sub.add_parser("smoke", help="run a real backend smoke test")
     smoke.add_argument("--backend", required=True)
     smoke.add_argument("--timeout", type=float, default=120.0)
@@ -1157,6 +1635,18 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_kill(args)
         if args.command == "list":
             return cmd_list(args)
+        if args.command == "frontier":
+            return cmd_frontier(args)
+        if args.command == "worktree":
+            if args.worktree_command == "create":
+                return cmd_worktree_create(args)
+            if args.worktree_command == "list":
+                return cmd_worktree_list(args)
+            if args.worktree_command == "remove":
+                return cmd_worktree_remove(args)
+            raise TeamctlError(f"unknown worktree command: {args.worktree_command}")
+        if args.command == "merge":
+            return cmd_merge(args)
         if args.command == "smoke":
             return cmd_smoke(args)
         if args.command == "doctor":

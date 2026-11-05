@@ -3,3 +3,7 @@
 
 # Ignore .zhanlu directory
 .zhanlu/
+
+# Python build artifacts
+__pycache__/
+*.pyc

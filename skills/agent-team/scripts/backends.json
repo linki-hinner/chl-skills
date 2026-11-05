@@ -10,6 +10,7 @@
         "-c", "approval_policy=never",
         "--skip-git-repo-check",
         "--sandbox", "workspace-write",
+        "--add-dir", "{feature_dir}",
         "--color", "never",
         "-C", "{workdir}",
         "-"
@@ -19,6 +20,7 @@
       "resume": [
         "codex", "exec", "resume", "{session}",
         "--skip-git-repo-check",
+        "--add-dir", "{feature_dir}",
         "-"
       ]
     },
