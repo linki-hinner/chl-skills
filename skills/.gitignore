@@ -7,3 +7,7 @@
 # Python build artifacts
 __pycache__/
 *.pyc
+
+# Vendored upstream skill repos (tracked upstream, not in this repo)
+/web-access/
+/skills/
