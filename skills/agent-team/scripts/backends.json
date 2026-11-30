@@ -29,7 +29,6 @@
       "version_command": ["opencode", "--version"],
       "command": [
         "opencode", "run",
-        "--dir", "{workdir}",
         "--format", "json",
         "--auto",
         "{bootstrap}"
@@ -39,7 +38,6 @@
       "resume": [
         "opencode", "run",
         "--session", "{session}",
-        "--dir", "{workdir}",
         "--format", "json",
         "--auto",
         "{bootstrap}"
