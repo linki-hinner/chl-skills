@@ -11,3 +11,5 @@ __pycache__/
 # Vendored upstream skill repos (tracked upstream, not in this repo)
 /web-access/
 /skills/
+/mineru-ai/
+/Pretty-mermaid-skills/
