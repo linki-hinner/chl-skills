@@ -2,7 +2,8 @@
 
 这是 `D:\project` 下所有**自定义 skill** 的唯一事实来源（single source of truth）。
 
-> 远程仓库：`git@github.com:linki-hinner/chl-skills.git`（分支 `main`）
+> 远程仓库：`https://github.com/linki-hinner/chl-skills.git`（SSH：`git@github.com:linki-hinner/chl-skills.git`，分支 `main`）。
+> 当前是**私有仓库**；cc-switch 若无法直接拉取私有仓库，改用 ZIP 方式（见 `docs/cc-switch-sync.md`）。
 
 - 以后新增、修改、优化 skill，**都在这个仓库里做**。
 - `~/.claude/skills`、`~/.config/opencode/skills`、`~/.cc-switch/skills` 只作为分发目标，不直接编辑。

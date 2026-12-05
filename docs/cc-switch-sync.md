@@ -16,15 +16,14 @@
 
 ### 第一次
 
-1. 仓库已经存在：`git@github.com:linki-hinner/chl-skills.git`。首次推送只需：
+1. 仓库已经存在：`git@github.com:linki-hinner/chl-skills.git`（本机 `origin` 已配置为等价的 HTTPS 地址）。首次推送只需：
 
    ```powershell
    cd D:\project\chl-skills
-   git remote add origin git@github.com:linki-hinner/chl-skills.git
    git push -u origin main
    ```
 
-   > 建议仓库设为 public；私有仓库 cc-switch 可能无法直接拉取。
+   > **当前仓库是 private。** cc-switch 直接拉取私有仓库可能失败；如果 cc-switch 的「仓库」页读不到技能，把仓库改成 public，或改用方式 B（ZIP）。
 
 2. 打开 cc-switch → **Skills** → **仓库管理** → **添加仓库**，填写：
 
