@@ -1,6 +1,8 @@
-# custom-skills — 自定义 Skill 仓库
+# chl-skills — 自定义 Skill 仓库
 
 这是 `D:\project` 下所有**自定义 skill** 的唯一事实来源（single source of truth）。
+
+> 远程仓库：`git@github.com:linki-hinner/chl-skills.git`（分支 `main`）
 
 - 以后新增、修改、优化 skill，**都在这个仓库里做**。
 - `~/.claude/skills`、`~/.config/opencode/skills`、`~/.cc-switch/skills` 只作为分发目标，不直接编辑。
@@ -11,7 +13,7 @@
 ## 目录结构
 
 ```
-custom-skills/
+chl-skills/
 ├── README.md                 # 本文件
 ├── AGENTS.md                 # Agent 工作规则（写/改 skill 前必读）
 ├── .gitignore
@@ -40,7 +42,7 @@ custom-skills/
 在 PowerShell 中执行：
 
 ```powershell
-cd D:\project\custom-skills
+cd D:\project\chl-skills
 
 # 1. 新建 skill（名称用小写 + 连字符）
 powershell -ExecutionPolicy Bypass -File .\scripts\new-skill.ps1 `
@@ -135,4 +137,4 @@ git commit -m "docs(skill): clarify output format"
 
 ## 一句话规则
 
-**写/改 skill → 只改 `D:\project\custom-skills\skills\<name>\` → 校验 → 提交 → 用 cc-switch 同步。**
+**写/改 skill → 只改 `D:\project\chl-skills\skills\<name>\` → 校验 → 提交 → 用 cc-switch 同步。**

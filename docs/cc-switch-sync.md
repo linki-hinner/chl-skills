@@ -16,31 +16,31 @@
 
 ### 第一次
 
-1. 在 GitHub 建一个仓库（建议 public；私有仓库 cc-switch 可能无法直接拉取）。
-2. 推送本仓库：
+1. 仓库已经存在：`git@github.com:linki-hinner/chl-skills.git`。首次推送只需：
 
    ```powershell
-   cd D:\project\custom-skills
-   git remote add origin https://github.com/<you>/<repo>.git
-   git branch -M main
+   cd D:\project\chl-skills
+   git remote add origin git@github.com:linki-hinner/chl-skills.git
    git push -u origin main
    ```
 
-3. 打开 cc-switch → **Skills** → **仓库管理** → **添加仓库**，填写：
+   > 建议仓库设为 public；私有仓库 cc-switch 可能无法直接拉取。
+
+2. 打开 cc-switch → **Skills** → **仓库管理** → **添加仓库**，填写：
 
    | 字段 | 值 |
    |---|---|
-   | Owner | 你的 GitHub 用户名/组织 |
-   | Name | 仓库名 |
+   | Owner | `linki-hinner` |
+   | Name | `chl-skills` |
    | Branch | `main` |
    | Subdirectory | `skills` |
 
-4. 回到 **Skills → 仓库**，找到本仓库的 skill，点 **安装**，在「安装到」里勾选 Claude Code / OpenCode / Codex。
+3. 回到 **Skills → 仓库**，找到本仓库的 skill，点 **安装**，在「安装到」里勾选 Claude Code / OpenCode / Codex。
 
 ### 以后每次修改
 
 ```powershell
-cd D:\project\custom-skills
+cd D:\project\chl-skills
 # 编辑 skills/<name>/...
 powershell -ExecutionPolicy Bypass -File .\scripts\validate.ps1
 git add skills/<name>
@@ -59,7 +59,7 @@ git push
 适合临时试用、单机使用。
 
 ```powershell
-cd D:\project\custom-skills
+cd D:\project\chl-skills
 powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1 -Name <skill-name>
 # 产物：dist\<skill-name>.zip（内含 <skill-name>\SKILL.md）
 ```
@@ -81,7 +81,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1 -Name <skill-name
 当 skill 已经在 OpenCode 或 Claude 的目录里跑通，想收编进 cc-switch：
 
 ```powershell
-cd D:\project\custom-skills
+cd D:\project\chl-skills
 powershell -ExecutionPolicy Bypass -File .\scripts\link.ps1 -Target opencode
 # 或 -Target claude
 ```

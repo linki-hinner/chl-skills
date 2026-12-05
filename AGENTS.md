@@ -1,4 +1,4 @@
-# custom-skills — Agent 工作规则
+# chl-skills — Agent 工作规则
 
 本仓库是 `D:\project` 下**自定义 skill 的唯一事实来源**。
 
@@ -30,7 +30,7 @@
 ## 标准工作流
 
 ```powershell
-cd D:\project\custom-skills
+cd D:\project\chl-skills
 
 # 新建
 powershell -ExecutionPolicy Bypass -File .\scripts\new-skill.ps1 -Name <name> -Description "<description>"
