@@ -72,4 +72,4 @@
 - 本机旧进程可能抢 MQ、锁 jar、写同一开发库；`verify` 前先查端口与消费者，能停的记录 PID，不能停的用隔离 profile/队列/端口，或停下问用户。
 - 源码 UTF-8；PowerShell 5.1 写文件用 .NET `WriteAllText` 无 BOM，不要用 `Set-Content -Encoding UTF8`（带 BOM 会让 Java 编译失败）。
 - 应用运行日志是 GBK；复杂 PowerShell 写 `.ps1` 再 `-File` 执行。
-- 技能安装目录只由用户同步；agent 只改 `F:\agent-workbench\myskill\` 源文件。
+- 技能安装目录只由用户同步；agent 只改 chl-skills 仓库 `skills/` 下的源文件。

@@ -38,6 +38,25 @@ chl-skills/
 
 ---
 
+## 已收录 skill
+
+| skill | 用途 |
+|---|---|
+| `agent-team` | 原型优先的两阶段交付流水线：原型切片验证 → 三角色交付（文档链、编码/测试 agent、门禁、双轴审查、验收） |
+| `adversarial-testing` | 以发现尽可能多 Bug 为目标的对抗性测试（端到端/集成/接口/单元） |
+| `background-task-watch` | 小时级后台长任务定时看守：cron 整点检查、四分支判断、完成即自删 |
+| `commit-rules` | miaoyi 系列仓库的提交与推送规则 |
+| `multi-agent-workflow` | `agent-team` 的兼容别名 |
+| `mumu-emulator` | 网易 MuMu 模拟器的命令行自动化（多开、adb、截图、改机、抓包） |
+| `project-agents-md` | 写入前先定位项目 AGENTS.md / CLAUDE.md 的前置检查 |
+| `user-acceptance` | 自动化测试通过后的渐进式用户验收包 |
+| `verify-gate` | 交付前的机械验证门禁（测试凭据、构建、双轴审查） |
+| `web-mic-audio-injection` | 给浏览器 Web 应用注入假麦克风音频，验证语音链路 |
+| `wechat-export` | 本机 Windows 微信 4.x 聊天记录导出与 agent 分析（SIWX） |
+| `workbench-nav` | 本机工作台开工前的导航与红线 |
+
+---
+
 ## 快速开始
 
 在 PowerShell 中执行：

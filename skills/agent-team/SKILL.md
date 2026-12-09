@@ -21,7 +21,7 @@ description: 原型优先的两阶段工作流：先用最小纵向切片验证�
 
 原型细节与预算见 `references/prototype.md`。**默认先原型**；只有需求明确、路径熟悉、改动小（修已知 Bug、加一个字段）才可直接进入交付模式。
 
-下文用 `$TEAMCTL` 代指 agent-team 目录下的 `scripts/teamctl.py`：本机源文件是 `F:\agent-workbench\myskill\agent-team\scripts\teamctl.py`，安装后指向对应的安装目录。
+下文用 `$TEAMCTL` 代指 agent-team 目录下的 `scripts/teamctl.py`：源文件是本仓库的 `skills/agent-team/scripts/teamctl.py`，安装后指向对应的安装目录。
 
 ## 开工第一步
 
