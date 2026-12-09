@@ -23,8 +23,6 @@ chl-skills/
 │       ├── SKILL.md          # 必需：frontmatter + 指令
 │       ├── scripts/          # 可选：确定性脚本
 │       └── references/       # 可选：参考资料
-├── templates/
-│   └── SKILL.md              # 新建 skill 的模板
 ├── scripts/
 │   ├── new-skill.ps1         # 生成新 skill 骨架
 │   ├── validate.ps1          # 校验所有 skill
