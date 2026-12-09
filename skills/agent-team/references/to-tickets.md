@@ -1,6 +1,7 @@
 # to-tickets（内置文档链第 3 步）
 
 > 来源：mattpocock/skills @4ae2317，按 agent-team 本地 `.scratch` 模式改写。
+> **前置：** 只在交付模式拆票。原型阶段不建 `issues/`、不拆 ticket；原型确认后由 spec 升级而来。
 
 把 spec / 计划拆成 **tracer-bullet tickets**：每个 ticket 是一条窄而完整的纵向切片，并声明**阻塞边**（blocked by）。落 `.scratch/<feature>/issues/`，一个 ticket 一个文件，编号即依赖序。
 

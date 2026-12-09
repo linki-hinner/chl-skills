@@ -14,6 +14,7 @@ myskill/
 │   ├── user-acceptance/          用户验收包
 │   ├── verify-gate/              交付前机械验证门禁
 │   ├── web-mic-audio-injection/  假麦克风音频注入
+│   ├── wechat-export/            微信聊天记录导出/解密/分析（SIWX）
 │   └── workbench-nav/            开工前必读工作台地图
 └── <vendored 上游仓库>/     ← 带自己的 .git，已被 .gitignore 忽略，需单独 clone
     ├── web-access/

@@ -16,6 +16,7 @@ Worker contract (in the prompt footer):
 Commands:
   dispatch/status/wait/collect/kill/list  worker lifecycle
   frontier                                ready tickets from issues/*.md
+  prototype                               optional prototype.md record (only when the user asked to keep one) + print budget
   worktree create/list/remove             one worktree per ticket
   merge                                   merge worker branch into integration
   smoke/doctor                            channel and environment checks
@@ -1051,6 +1052,110 @@ def cmd_frontier(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Prototype mode scaffold
+# ---------------------------------------------------------------------------
+
+PROTOTYPE_BUDGET: list[tuple[str, str]] = [
+    ("时间", "1 个会话 / 1–2 小时（项目可调）"),
+    ("范围", "1 条纵向切片，最多 2 个入口"),
+    ("测试", "2–3 条基础 TDD 测试（主路径 1 + 关键失败 1）"),
+    ("构建", "compile + 单测试类；不跑完整 verify"),
+    ("文档", "默认 0 份；用户明确要求留档时才写 prototype.md；不写 ADR/spec/tickets/HANDOVER/验收包"),
+    ("评审", "主 agent 自检；不派测试 agent、不做双轴审查"),
+    ("提交", "默认不 commit；用户明确要求才提交原型分支"),
+]
+
+PROTOTYPE_NEXT_STEPS = [
+    "默认不落文档：只保留代码 + 2–3 条测试",
+    "跑通一条链路并准备演示",
+    "让用户在对话里确认 confirmed / rejected / exploring",
+    "confirmed 后进入交付模式；rejected 停止或改方向",
+    "仅当用户明确要求留档时，填写并保留 prototype.md",
+]
+
+
+def prototype_template(name: str, timebox: str) -> str:
+    return f"""# Prototype: {name}
+
+- 状态：exploring
+- 日期：{datetime.now().strftime('%Y-%m-%d')}
+- 时间盒：{timebox}
+
+## 目标与非目标
+- 验证：
+- 不验证：
+
+## 关键假设
+- 业务：
+- 技术：
+
+## 最小切片
+- 入口：
+- 链路：
+- 结果：
+
+## 怎么跑
+```bash
+# TODO: 启动命令 / 接口 / 账号
+```
+
+## 已验证
+-
+
+## 未验证 / 已知问题
+-
+
+## 原型约束
+- 默认不落文档；本文件仅在用户明确要求留档时使用
+- 只做 1 条纵向切片
+- 只保留 2–3 条基础 TDD 测试
+- 不写 ADR/spec/tickets/HANDOVER/验收包
+- 不跑完整 verify、不派测试 agent、不做双轴审查
+
+## 结论
+- [ ] confirmed
+- [ ] rejected
+- [ ] exploring
+- 用户确认：
+"""
+
+
+def cmd_prototype(args: argparse.Namespace) -> int:
+    feature_dir = Path(args.feature_dir).expanduser().resolve()
+    feature_dir.mkdir(parents=True, exist_ok=True)
+    path = feature_dir / "prototype.md"
+    if path.exists() and not args.force:
+        raise TeamctlError(
+            f"prototype.md already exists: {path} (use --force to overwrite)"
+        )
+
+    name = args.name or feature_dir.name
+    path.write_text(prototype_template(name, args.timebox), encoding="utf-8")
+
+    payload = {
+        "ok": True,
+        "path": str(path),
+        "name": name,
+        "timebox": args.timebox,
+        "budget": {label: value for label, value in PROTOTYPE_BUDGET},
+        "next_steps": PROTOTYPE_NEXT_STEPS,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return EXIT_OK
+
+    print(f"prototype: {path}")
+    print("注意：原型默认不落文档；本次生成仅供用户要求的留档。")
+    print("原型预算：")
+    for label, value in PROTOTYPE_BUDGET:
+        print(f"  - {label}：{value}")
+    print("下一步：")
+    for index, step in enumerate(PROTOTYPE_NEXT_STEPS, start=1):
+        print(f"  {index}. {step}")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
 # Git worktrees and integration merges
 # ---------------------------------------------------------------------------
 
@@ -1560,6 +1665,16 @@ def build_parser() -> argparse.ArgumentParser:
     frontier.add_argument("--fail-if-empty", action="store_true")
     frontier.add_argument("--json", action="store_true")
 
+    prototype = sub.add_parser(
+        "prototype",
+        help="create an optional prototype.md record (only when the user asked to keep one) and print the prototype budget",
+    )
+    prototype.add_argument("--feature-dir", required=True)
+    prototype.add_argument("--name", default=None, help="title; defaults to the feature dir name")
+    prototype.add_argument("--timebox", default="1–2 小时")
+    prototype.add_argument("--force", action="store_true")
+    prototype.add_argument("--json", action="store_true")
+
     worktree = sub.add_parser("worktree", help="create/list/remove git worktrees")
     worktree_sub = worktree.add_subparsers(dest="worktree_command", required=True)
 
@@ -1637,6 +1752,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_list(args)
         if args.command == "frontier":
             return cmd_frontier(args)
+        if args.command == "prototype":
+            return cmd_prototype(args)
         if args.command == "worktree":
             if args.worktree_command == "create":
                 return cmd_worktree_create(args)

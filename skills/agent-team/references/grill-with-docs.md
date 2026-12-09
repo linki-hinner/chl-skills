@@ -2,6 +2,7 @@
 
 > 来源：mattpocock/skills @4ae2317（`grill-with-docs` + `grilling`），按 agent-team 本地模式改写。
 > 依赖：`domain-modeling`（术语/ADR 的详细格式）；未安装时按本文末尾规则执行。
+> **前置：** 原型已 `confirmed`。原型阶段的假设在对话里确认（用户要求留档时才读 `prototype.md`），不做完整 grilling、不写 ADR/术语表。
 
 目标：在动手前把方案问透，同时把领域词汇与难逆决策落成文档（`GLOSSARY.md`、`docs/adr/`）。
 

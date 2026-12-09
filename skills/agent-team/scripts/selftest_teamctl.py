@@ -256,6 +256,42 @@ def main() -> int:
     assert "base.txt" in conflicted["conflicts"], conflicted
     assert git(repo, "rev-parse", "--verify", "-q", "MERGE_HEAD", check=False) == ""
 
+    # prototype scaffold: JSON output, template content, duplicate guard, force
+    proto_feature = repo / ".scratch" / "proto-demo"
+    proto_payload = json.loads(
+        run(
+            "prototype",
+            "--feature-dir",
+            str(proto_feature),
+            "--name",
+            "demo",
+            "--timebox",
+            "30 分钟",
+            "--json",
+        ).stdout
+    )
+    proto_path = Path(proto_payload["path"])
+    assert proto_path == proto_feature / "prototype.md", proto_path
+    assert proto_payload["ok"] is True, proto_payload
+    assert "2–3 条基础 TDD 测试" in proto_payload["budget"]["测试"], proto_payload
+    proto_text = proto_path.read_text(encoding="utf-8")
+    assert "# Prototype: demo" in proto_text, proto_text
+    assert "时间盒：30 分钟" in proto_text, proto_text
+    assert "## 结论" in proto_text, proto_text
+
+    # existing file must not be overwritten without --force
+    run("prototype", "--feature-dir", str(proto_feature), expect=1)
+    forced = json.loads(
+        run("prototype", "--feature-dir", str(proto_feature), "--force", "--json").stdout
+    )
+    assert forced["name"] == "proto-demo", forced
+    assert "1–2 小时" in Path(forced["path"]).read_text(encoding="utf-8")
+
+    # human output prints the budget checklist
+    human = run("prototype", "--feature-dir", str(repo / ".scratch" / "proto-human")).stdout
+    assert "原型预算：" in human, human
+    assert "下一步：" in human, human
+
     print("selftest OK")
     print(f"root: {root}")
     return 0

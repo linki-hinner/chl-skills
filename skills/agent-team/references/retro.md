@@ -7,6 +7,7 @@
 
 - 每个 feature 关闭后（用户验收通过）。
 - 某轮交付特别不顺时（中断、返工、误判、漏测），可单独触发。
+- 原型结束（confirmed/rejected）只做 5 分钟轻复盘，结论在对话里给出；用户要求留档时才写 `prototype.md`，不产出 `retro.md`。
 - 默认在当前会话做；会话已清空则看该 feature 的 `prompts/`、`rounds/`、`test-runs/`。
 
 ## 找什么（按严重度排）

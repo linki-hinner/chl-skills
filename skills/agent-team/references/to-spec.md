@@ -1,6 +1,7 @@
 # to-spec（内置文档链第 2 步）
 
 > 来源：mattpocock/skills @4ae2317，按 agent-team 本地 `.scratch` 模式改写。
+> **前置：** 原型已 `confirmed`（或阶段 0 已在对话里说明跳过原型）。先用对话确认的结论提炼假设；若用户要求留档，再读 `.scratch/<feature>/prototype.md`。不要重新采访用户。
 
 把当前对话与代码理解**综合**成 spec。**不要再采访用户**；只整理已经谈定的内容。默认落 `.scratch/<feature>/spec.md`；项目配置了真实 tracker 时按 `project-profile.md` 发布。
 

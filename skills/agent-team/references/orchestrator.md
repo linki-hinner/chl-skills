@@ -6,10 +6,38 @@
 
 - codex/opencode 后端可用：首次或换机器先 `python "$TEAMCTL" doctor`，再按需 `smoke --backend <name>`；项目有 `AGENTS.md` 时确认子 agent 会读到它。
 - 文档链用**本 skill 内置副本**（`references/grill-with-docs.md`、`to-spec.md`、`to-tickets.md`），不再要求安装外部同名 skill；`domain-modeling`、`codebase-design` 仍作为可选深度参考。
-- 开始前与用户确认：验收标准、迭代上限（默认每 ticket 3 轮修复、整体超时即停）、是否允许同仓库并行。
+- 开始前与用户确认：走原型还是交付；原型确认关键假设与演示目标，交付确认验收标准、迭代上限（默认每 ticket 3 轮修复、整体超时即停）、是否允许同仓库并行。
 - 派发词里直接写“读 `agent-team/references/...`”或绝对路径；不要假设子 agent 能加载本 skill。
 
+## 阶段 0：模式选择（先做）
+
+新 feature 先判断走哪条路：
+
+- **原型**：业务口径未定、代码落点未定、技术假设未验证、跨仓库、需求含“先跑通/最小成本/不确定”。默认走这里。
+- **直接交付**：需求明确、路径熟悉、改动小（修已知 Bug、加一个字段）。记录一句“为什么可跳过原型”。
+
+判断结果在对话里说明；进入交付后写进 spec 的 Further Notes。用户明确要求留档时才写 `.scratch/<feature>/prototype.md`；不要只在脑子里决定。
+
+## 阶段 0.5：原型（默认）
+
+读 `references/prototype.md`。目标是**买信息**，不是交付。
+
+1. 定时间盒（默认 1 个会话 / 1–2 小时）和一条纵向切片；默认不生成 `prototype.md`，只有用户明确要求留档时才用 `python "$TEAMCTL" prototype --feature-dir <abs>/.scratch/<feature>`。
+2. 主 agent 可直接写，或只派 1 个编码 agent；不派测试 agent、不建 worktree 矩阵。
+3. 只保留 2–3 条基础 TDD 测试：主路径 1 条 + 关键失败 1 条；不碰真实中间件、不做边界矩阵。
+4. 只跑 `compile` + 单测试类；不跑完整 `verify`。
+5. 产物默认只有代码 + 2–3 条测试 + 对话结论；用户明确要求留档时才落 `.scratch/<feature>/prototype.md`；不写 ADR/spec/tickets/HANDOVER/验收包。
+6. 给用户一个可运行演示，明确问“口径和主链路是否成立”。
+
+退出：
+
+- `confirmed` → 进入阶段 1，按交付模式补文档与门禁。
+- `rejected` → 停止或改方向，不写交付物。
+- `exploring` → 在对话里只写下一轮要验证什么，不扩范围。
+
 ## 阶段 1：打磨方案（grill-with-docs）
+
+> 进入本阶段的前提：原型 `confirmed`，或阶段 0 已在对话里说明“为什么可跳过原型”。
 
 1. **现状盘点（三版本都得看）**：同一产品的全部版本仓库都要过一遍——对内 PC、对外 PC（含 H5）、移动版。它们共用同一个数据库，任何版本都可能已有相关能力；未盘点就设计会重造已有能力或误判“没有此功能”。盘点结论落 ADR。
 2. 按 `references/grill-with-docs.md` 逐轮追问；术语谈定就更新 `GLOSSARY.md`，难逆决策写 ADR。
@@ -81,7 +109,9 @@ python "$TEAMCTL" frontier --feature-dir <abs>/.scratch/<feature>
 - **报告不合格**（无证据、不可复现）→ 重派测试 agent 并指明缺什么。
 - 每完成 1 个 ticket 向用户报一次进度（一句话 + 报告路径）；全部完成或触发上限时做最终汇报。
 
-## 阶段 7：用户验收与复盘
+## 阶段 7：用户验收与复盘（仅交付模式）
+
+> 原型阶段不做验收包，只做一次演示确认；不要把对话结论或可选的 `prototype.md` 包装成 `READY/MANUAL/ACCEPTANCE`。
 
 1. 所有 ticket 到 `test-passed` 后，按 `references/acceptance.md` + `user-acceptance` 产出渐进式验收包；用户确认后才改 `done`、写关闭记录、提交（commit 带 `[verified]`）。
 2. 关闭后按 `references/retro.md` 做 15 分钟复盘，落 `.scratch/<feature>/retro.md`，只提 1–3 条环境改进；通用教训写回 `agent-team` 的 reference。

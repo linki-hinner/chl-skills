@@ -1,5 +1,7 @@
 # 用户验收包（acceptance）
 
+> **原型阶段不产出验收包。** 原型只用代码 + 2–3 条测试 + 一次演示让用户确认方向；`prototype.md` 仅在用户要求留档时存在；`READY/MANUAL/ACCEPTANCE` 只在交付模式、ticket 到 `test-passed` 后创建。
+
 你是主 agent，所有 ticket 已到 `test-passed`（待用户验收）。先加载 `user-acceptance` skill 执行验收包——12 条硬规则、`READY/MANUAL/scripts` 目录约定、交接前自检都在那里；本文件只写 agent-team 的交付与关闭要求。
 
 ## agent-team 额外要求
