@@ -173,7 +173,7 @@ $adb = Join-Path $install 'nx_main\adb.exe'
 | 文件 | 内容 |
 |---|---|
 | `references/mumumanager-cli.md` | 全部子命令与参数、`info` JSON 字段、可写配置项清单 |
-| `references/adb.md` | 端口规则、多实例、装包/包名/Activity、截图录屏、ABI、分身 UserId、hosts、Magisk |
+| `references/adb.md` | 端口规则、多实例、装包/包名/Activity、debug/release 包判定、备份已安装 APK、签名冲突处理、截图录屏、ABI、分身 UserId、hosts、Magisk |
 | `references/network-and-capture.md` | 网络桥接、ADB 远程调试、Android Studio、Charles 抓包与证书、UU 坑 |
 | `references/script-editor.md` | MuMu 脚本编辑器完整命令语法、组合示例、错误提示 |
 | `references/local-setup.md` | 本机实测记录：启动耗时、多开端口、root/磁盘、截图路径、中文输入、`info` 结构差异 |

@@ -109,6 +109,37 @@ ROOT 开关（`root_permission`）管的是**应用层 su**：RE 文件管理器
 
 拿不到 Activity 名时：`adb logcat ActivityManager:I *:s | findstr cmp`，然后启动应用，看 `cmp=包名/Activity`。
 
+### 判断装的是 debug 包还是 release 包
+
+```powershell
+& $adb -s $dev shell "dumpsys package com.xxx | grep -m1 'flags=\['"
+```
+
+- `flags=[ DEBUGGABLE ... ]` → **debug 包**：可挂调试器（Flutter 的 `flutter attach`、Dart VM service、断点）都依赖这个标志
+- 没有 `DEBUGGABLE` → **release 包**：只能当黑盒跑，任何需要调试器的能力都不可用
+
+`versionName` 与本地工程对不上时，多半是别人构建的包。处理前先备份，别直接覆盖。
+
+### 备份已安装的 APK
+
+已安装应用的 APK 在 `/data/app/...`，普通权限读不到，要先 root：
+
+```powershell
+& $adb -s $dev root
+$path = (& $adb -s $dev shell "pm path com.xxx") -replace '^package:','' -replace "`r",''
+& $adb -s $dev pull $path D:\tmp\com.xxx-backup.apk
+```
+
+### 签名不同不能覆盖安装
+
+`install -r` 只在签名一致时可用。换成别人签名的包（release 签名 vs 本机 debug 签名）会直接失败：
+
+```
+INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package com.xxx signatures do not match
+```
+
+处理顺序：**备份 APK → `uninstall` → 安装新包**。卸载会清掉应用数据（登录态、缓存），确认可以丢再动手。
+
 ### 应用分身（同一个 App 多开）
 
 Android 多用户实现，包名相同，靠 `--user` 区分：主用户 `0`，分身 `10`、`11`、`12`…
