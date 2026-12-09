@@ -9,7 +9,7 @@ description: 工作台开工前置步骤（强制）：任务只要在本机（F
 
 ## 何时必须读
 
-- 在本机开始任何新任务（不区分项目：lingxi / miaoyi / nl2sql / myskill 等）
+- 在本机开始任何新任务（不区分项目：lingxi / miaoyi / nl2sql / chl-skills 等）
 - 从检查点、压缩上下文或另一个 agent 续接时
 - 遇到环境异常：网络/代理、Docker、端口占用、编码乱码、构建失败、模拟器/adb
 - 准备联网下载依赖或访问境外站点
