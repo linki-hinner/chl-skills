@@ -57,11 +57,11 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 
 ### 场景 JSON 与 `run` 命令
 
-`run` 用 Windows `PrintWindow` 只抓 MuMu 渲染窗口（不置顶、不抢焦点，MuMu 被别的窗口盖住也能录；若 MuMu 最小化会临时无激活恢复，结束再最小化回去），按步骤执行；任一步失败会截 `99_failure.png` 并停止，返回码 2。产物目录：
+`run` 用 Windows `PrintWindow` 只抓 MuMu 渲染窗口（不置顶、不抢焦点，MuMu 被别的窗口盖住也能录；若 MuMu 最小化会临时无激活恢复——**检测到副屏时把窗口移到副屏显示/录制**，结束隐藏移回原位置并重新最小化，只有单屏才在原位置恢复），按步骤执行；任一步失败会截 `99_failure.png` 并停止，返回码 2。产物目录：
 
 ```text
 <out>/
-├── video.mp4        # 整段流程录屏（截图式抓 MuMu 窗口 → ffmpeg 编 H.264；默认 10fps）
+├── video.mp4        # 整段流程录屏（截图式抓 MuMu 窗口 → ffmpeg 编 H.264；默认 30fps）
 ├── NN_<name>.png    # shot 步骤截图（设备侧真实像素）
 ├── 99_failure.png   # 仅失败时
 ├── logcat.txt       # 结束时的 logcat（--filter 可选）
@@ -107,13 +107,13 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 | `foreground` | `expect` | 校验前台包名 |
 | `logs` | `file`, `lines`, `filter`, `clear` | 中途抓一段日志 |
 
-注意：MuMu 被其它窗口盖住或用户切去干别的都不影响录屏（只抓 MuMu 自己的窗口内容，不会录到遮挡窗口）；但**录制期间不要改变 MuMu 窗口大小/旋转屏幕/手动最小化/隐藏**，否则画面会冻结或分辨率变化。`run` 期间你可以在别的窗口正常工作。
+注意：MuMu 被其它窗口盖住或用户切去干别的都不影响录屏（只抓 MuMu 自己的窗口内容，不会录到遮挡窗口）；最小化时会临时恢复到**副屏**（没有副屏才在原位置无激活恢复），结束隐藏移回原位再最小化，不影响你的前台窗口。但**录制期间不要改变 MuMu 窗口大小/旋转屏幕/手动最小化/隐藏**，否则画面会冻结或分辨率变化。`run` 期间你可以在别的窗口正常工作。
 
 ## 录屏方案（实测结论）
 
 | 方案 | 命令 | 实测情况 |
 |---|---|---|
-| **MuMu 窗口抓屏（PrintWindow，推荐/默认）** | `record out.mp4 --duration N [--fps 10]` 或 `run` | `PrintWindow(PW_RENDERFULLCONTENT)` 抓 MuMu 渲染窗口 → ffmpeg rawvideo → H.264 MP4，默认 10fps；**只录 MuMu 窗口：被其它窗口遮挡/不在最前/移出屏幕也能录，不置顶、不抢焦点**；MuMu 最小化时临时 `SW_SHOWNOACTIVATE` 恢复（用户前台窗口不变）并在结束后重新最小化；`hide_window` 隐藏状态抓不到；录制中改窗口大小/旋转会导致画面冻结；不支持系统内部声音 |
+| **MuMu 窗口抓屏（PrintWindow，推荐/默认）** | `record out.mp4 --duration N [--fps 30]` 或 `run` | `PrintWindow(PW_RENDERFULLCONTENT)` 抓 MuMu 渲染窗口 → ffmpeg rawvideo → H.264 MP4，默认 **30fps**（实测抓帧 12ms/帧≈82fps、整条管道 60fps，30fps 可稳定满足）；**只录 MuMu 窗口：被其它窗口遮挡/不在最前/移出屏幕也能录，不置顶、不抢焦点**；MuMu 最小化时无激活恢复到**副屏**（`EnumDisplayMonitors` 动态读当前主副屏；跨 DPI 副屏会等窗口尺寸稳定后按实际尺寸录），结束隐藏移回原位置并重新最小化；单屏无副屏时在原位置无激活恢复；`hide_window` 隐藏状态抓不到；录制中改窗口大小/旋转会导致画面冻结；不支持系统内部声音 |
 | adb `screenrecord` | `record out.mp4 --method adb` | **MuMu 6.8.8.0 / Android 15 引擎实测只录到 1 帧**（`--verbose` 输出 `recorded 1 frames in N seconds`），不可用于验收；保留给其它引擎/真机 |
 
 录屏没有声音：本机 dshow 只有麦克风输入，无立体声混音；需要声音要另装虚拟声卡或手动配置。
@@ -138,7 +138,7 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 7. **monkey 启动到错误页面**：debug 包存在多个 LAUNCHER Activity 时 `monkey -p pkg` 可能进调试页（如 LeakCanary）；`launch pkg --activity .ui.MainActivity` 显式指定。
 8. **冷启动白屏**：本轮实测 12580 debug 包 force-stop 后白屏约 15 秒才出首帧；`wait-text` 超时给足 30~35s。
 9. **白屏/切换瞬间 `uiautomator dump` 可能报 `null root node`**：等画面稳定后重试；`mumu.py ui/wait-text/tap-text` 内置重试。
-10. **录屏只抓 MuMu 窗口，不怕遮挡**：`PrintWindow(flag=2)` 直接取 MuMu 渲染窗口内容（实测被顶置纯色窗口盖住时仍录到正确页面，且不切换用户前台窗口）；不要退回 gdigrab `desktop`（会录到盖在上面的窗口）或 `-i hwnd=...`（GPU 窗口抓出黑屏）。限制：`hide_window` 后抓不到；录制中改窗口大小/旋转/手动最小化会让画面冻结。录制期间用户正常用其他窗口不受影响。
+10. **录屏只抓 MuMu 窗口，不怕遮挡**：`PrintWindow(flag=2)` 直接取 MuMu 渲染窗口内容（实测被顶置纯色窗口盖住时仍录到正确页面，且不切换用户前台窗口）；不要退回 gdigrab `desktop`（会录到盖在上面的窗口）或 `-i hwnd=...`（GPU 窗口抓出黑屏）。限制：`hide_window` 后抓不到；录制中改窗口大小/旋转/手动最小化会让画面冻结。MuMu 最小化时脚本会临时恢复到副屏（无副屏则原位置无激活恢复）并在结束后隐藏移回原位重新最小化；跨显示器/不同 DPI 时等待约 0.8s 让 MuMu 自适应窗口，录制分辨率可能随副屏缩放变化（内容完整）。脚本用 Per-Monitor-V2 DPI 感知，副屏坐标/尺寸动态读取。
 11. **`adb screenrecord` 在 MuMu Android 15 引擎只出 1 帧**（见上）。
 12. **`adb root` 不需要打开 ROOT 开关**；能否写 `/system` 只看 `system_disk_readonly`；本镜像没有 `adb remount`；改 `setting` 必须重启实例。
 13. **`hide_window` 后 `screencap` / `uiautomator` 仍可用**；但窗口录屏抓不到隐藏窗口（需先 `show_window`）；最小化状态 `record`/`run` 会自动无激活恢复并在结束后还原最小化。

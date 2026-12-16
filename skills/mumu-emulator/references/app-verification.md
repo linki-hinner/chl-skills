@@ -70,9 +70,10 @@ ffmpeg  -hide_banner -loglevel error -y -ss 8 -i evidence\video.mp4 -frames:v 1 
 
 - 机制：对 MuMu 的渲染窗口句柄调用 Win32 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，`GetDIBits` 取 BGRA 帧，按 fps 通过管道喂给 ffmpeg rawvideo 编 H.264 MP4；偶数化用 `scale=trunc(iw/2)*2:trunc(ih/2)*2`（如 747×1328 → 746×1328）。
 - **用户可以在别的窗口继续干活**：MuMu 被其它窗口遮挡、不在前台、甚至移出屏幕都不影响；录到的只有 MuMu 窗口内容，不会把覆盖在它上面的窗口录进去，也不会置顶/抢焦点。
-- **最小化也能录**：`IsIconic` 时用 `ShowWindow(SW_SHOWNOACTIVATE=4)` 恢复（不改变用户前台窗口），录制结束 `ShowWindow(SW_MINIMIZE=6)` 还原最小化。实测最小化状态下 `run` 场景 7/7 PASS、171 帧、结束后前台窗口不变且 MuMu 回到最小化。
-- 默认 10fps（`--fps` 可调；`run` 场景顶层 `fps` 字段可覆盖）。采集慢于节拍时会重复当前帧补齐时间，视频时长≈真实时长；抓取失败的帧会复用上一帧并计入 `failed_frames`。
-- 限制：`hide_window` 隐藏状态下抓不到（先 `show_window`）；录制中**不要改 MuMu 窗口大小/旋转屏幕/手动最小化**，会在该段冻结或分辨率不匹配；锁屏/睡眠同样会中断；不含系统内部音频。
+- **最小化也能录，且不会在主屏弹窗**：`IsIconic` 时先记下 `GetWindowPlacement` 的原始窗口矩形，然后 `ShowWindow(SW_SHOWNOACTIVATE=4)` 恢复（不激活、不抢焦点）并**立即移到副屏**（`EnumDisplayMonitors` 动态取当前非主屏工作区，按原窗口大小居中）。脚本使用 Per-Monitor-V2 DPI 感知，跨不同 DPI 的副屏后等待窗口/渲染区尺寸稳定（约 0.8s，Qt 会自适应缩放），再按最终渲染区尺寸抓帧。录制结束先 `SW_HIDE` 隐藏，再把隐藏窗口移回原主屏位置并等尺寸稳定/必要时纠正，最后 `SW_MINIMIZE` 还原最小化——主屏全程无可见弹窗，前台窗口不变。实测（当前布局：主屏 2560×1440@144dpi，副屏 1920×1080@96dpi）：最小化下 `record --duration 3` → `placed_on_secondary=true`、30fps、98 帧、`failed_frames=0`、视频 492×876、内容铺满 99%、结束后 `IsIconic=true` 且窗口原位、前台窗口未变。原窗口高度若超过主屏工作区，被 Windows 贴合后可能略矮（1394→1381）。
+- 只有一个显示器（无副屏）时：仍 `SW_SHOWNOACTIVATE` 在原位置无激活恢复，但窗口可能出现在你前台窗口没盖住的地方；单屏分支未单独实测。
+- 默认 **30fps**（`--fps` 可调；`run` 场景顶层 `fps` 字段可覆盖）。实测 747×1328 下 `PrintWindow+GetDIBits` 约 12.1ms/帧（≈82fps），整条抓帧→管道→ffmpeg 编码流水 244 帧/4.03s（≈60fps），30fps 可稳定满足；偶发采集慢于节拍时重复当前帧补齐时间，视频时长≈真实时长，抓取失败帧复用上一帧并计入 `failed_frames`。
+- 限制：`hide_window` 隐藏状态下抓不到（先 `show_window`）；录制中**不要改 MuMu 窗口大小/旋转屏幕/手动最小化**，会在该段冻结或分辨率不匹配；锁屏/睡眠同样会中断；不含系统内部音频。副屏 DPI/缩放与主屏不同时，MuMu 移到副屏后窗口会自适应缩小，录制分辨率随之变化（如 1920×1080@96dpi 副屏上约 492×876，内容完整；关键步骤截图仍是设备侧 1080×1920）。
 - 为什么不用 ffmpeg `gdigrab -i desktop`：抓的是屏幕合成结果，MuMu 被遮挡时录到的是盖在它上面的窗口；必须置顶并抢前台才能用。为什么不用 `-i hwnd=...`：只抓到窗口外框/标题栏，GPU 渲染区域全黑。为什么不用 adb `screenrecord`：本机 MuMu Android 15 引擎实测任意时长只输出 1 帧。`--method adb` 仅在其他环境备用（>170s 会分段并用 ffmpeg concat）。
 - 排查：如果视频黑屏/冻结——检查录制期间是否最小化/隐藏/缩放过窗口或被锁屏；如果是别的 App/桌面画面，说明用的不是当前 `window` 方式（旧版 gdigrab），更新脚本重录。`failed_frames` 相对总帧数很小属正常（转场瞬间抓取失败）。
 - `record --duration N` 是阻塞命令，启动/收尾约 1~3s；录制时长要覆盖操作。`run` 在单进程内同步录完整场景，时长刚好覆盖步骤，推荐验收用。

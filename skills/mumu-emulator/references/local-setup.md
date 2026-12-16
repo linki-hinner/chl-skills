@@ -211,24 +211,28 @@ $ mgr adb -v 0 -c go_home                                  → 前台回到 app.
 | `launch` / `launch --activity` | monkey 正常；**坑**：该 debug 包含 LeakCanary 的 LAUNCHER Activity，`monkey -p com.aspire.jiutian` 可能进 `leakcanary.internal.activity.LeakLauncherActivity`，用 `--activity .ui.main.MainActivity`（`am start -n`）才稳定 |
 | `wait-text` / `wait-stable` | 正常；切页后 `wait-text` 3~6s 命中；`wait-stable` 连续截图 MD5 判稳 |
 | `logs` | `logcat -d -t N` 落盘，regex 过滤；本次过滤词 `flutter\|lingxi\|FATAL` 命中 0 行（正常） |
-| `record --method window`（默认 auto） | **可用**：PrintWindow 抓 MuMu 渲染窗口 → ffmpeg rawvideo；实测 747×1328 自动修正为 746×1328、默认 10fps、h264、时长与真实耗时一致；不置顶不抢焦点 |
+| `record --method window`（默认 auto） | **可用**：PrintWindow 抓 MuMu 渲染窗口 → ffmpeg rawvideo；**默认 30fps**；不置顶不抢焦点；最小化时自动移到副屏录制（`placed_on_secondary=true`）、结束还原最小化/原位；实测 3s → 98 帧 / 3.27s、`failed_frames=0`、视频 492×876、内容铺满 99%（当前 1920×1080@96dpi 副屏） |
 | `record --method adb` | **不可用**：screenrecord 只有 1 帧（见上），仅保留给其它引擎；>170s 会分段 |
-| `run scenario.json --out DIR` | 10 步场景 PASS（launch→wait-text→wait-stable→shot→tap-text→wait-text→shot→back→wait-text→shot）：`video.mp4` 283 帧 / 28.3s、PNG、`logcat.txt`、`result.md`；**被置顶纯色窗口完全盖住 MuMu 时录制**，抽 1~27s 帧无覆盖色、18s 帧为调试工具页 |
+| `run scenario.json --out DIR` | 10 步遮挡场景 PASS（10fps 版本实测：`video.mp4` 283 帧 / 28.3s、4 PNG、`logcat.txt`、`result.md`；被顶置纯色窗口完全盖住时抽帧无覆盖色、18s 帧为调试工具页）；最小化+副屏 30fps 版复测：7 步精简场景 PASS、543 帧 / 18.1s、`failed_frames=0`、`placed_on_secondary=true`，结束后前台/窗口原位/最小化状态均保持 |
 
 ### 3. 录屏：PrintWindow 只抓 MuMu 窗口（2026-12-16 追测，取代 gdigrab 置顶方案）
 
-- **最终方案**：对 `info` 里的 `render_wnd` 调 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，`GetDIBits` 取 BGRA 帧，经 stdin 管道喂 `ffmpeg -f rawvideo -pix_fmt bgra` 编 H.264；后台线程按 fps 取帧，落后时重复当前帧补齐时长，结束关闭 stdin 收尾。**不置顶、不抢焦点**，用户可在其它窗口继续工作。
-- **被遮挡实测**：起一个 `topmost` 品红 Tk 窗口完全盖住 MuMu 后 `run` 同一 10 步场景 → 10/10 PASS，`video.mp4` 283 帧 / 28.3s；抽 1/5/10/14/16/18/22/27s 帧，品红采样像素全为 0，18s 帧确认为调试工具页。遮挡下 `PrintWindow` 每帧照常更新（tap 后抓到调试页、back 后抓回首页）。
-- **最小化实测**：`ShowWindow(main, SW_MINIMIZE=6)` 后：
-  - `record --duration 3` → 33 帧 / 3.3s、`failed_frames=0`，结束后 `IsIconic(main)=True` 且前台窗口句柄不变；
-  - `run` 精简场景 7/7 PASS、171 帧 / 17.1s；脚本用 `SW_SHOWNOACTIVATE=4` 临时恢复（实测前台窗口不变），结束 `SW_MINIMIZE=6` 还原最小化。
+- **最终方案**：对 `info` 里的 `render_wnd` 调 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，`GetDIBits` 取 BGRA 帧，经 stdin 管道喂 `ffmpeg -f rawvideo -pix_fmt bgra` 编 H.264；后台线程按 **30fps** 取帧，落后时重复当前帧补齐时长，结束关闭 stdin 收尾。**不置顶、不抢焦点**，用户可在其它窗口继续工作。
+- **性能实测（30fps 依据）**：747×1328 下 `PrintWindow` 单帧 12.1ms（≈82fps），`PrintWindow+GetDIBits` 12.1ms/帧；整条抓帧→管道→ffmpeg 编码流水 4.03s 写入 244 帧（≈60.5fps）→ 30fps 可稳定满足。输出尺寸 746×1328、时长准确；奇数宽高用 `scale=trunc(iw/2)*2:trunc(ih/2)*2` 修正；64 位下 GDI/Win32 句柄已设 ctypes `argtypes/restype`。
+- **被遮挡实测**：起 `topmost` 品红 Tk 窗口完全盖住 MuMu 后 `run` 10 步场景 → 10/10 PASS（283 帧 / 28.3s），抽 1~27s 帧品红采样像素全为 0，18s 帧为调试工具页；遮挡下 `PrintWindow` 每帧照常更新（tap 后抓调试页、back 后抓首页）。
+- **最小化 + 副屏实测**（当前显示器布局随环境变化，运行时动态读取）：主屏 `(0,0)-(2560,1440)` 144dpi，副屏 `(2560,0)-(4480,1080)` 96dpi。
+  - 需启用 **Per-Monitor-V2 DPI 感知**（`SetProcessDpiAwarenessContext(-4)`）：否则系统 DPI 感知下跨屏坐标会被虚拟化（目标 2580 实际落到 3870），且 MuMu 在 96dpi 副屏上会出现内容只渲染在左上 2/3、其余黑块。启用后坐标正确，MuMu 跨 DPI 自适应缩放（757×1394→约 505×929，render 747×1328→约 495×880），等窗口/渲染区稳定 ~0.8s 后按最终尺寸抓帧，内容铺满（非黑区域占比 0.99）。
+  - 恢复顺序：记下 `GetWindowPlacement` 正常矩形 → `ShowWindow(SW_SHOWNOACTIVATE=4)` → 立即 `SetWindowPos` 移到副屏（实测约 8ms 内离开主屏，不改变前台窗口）→ 等尺寸稳定。
+  - 还原顺序：`SW_HIDE` 隐藏 → 隐藏状态下移回主屏原矩形并等稳定/必要时纠正 → `SW_MINIMIZE` 回最小化（主屏不出现可见窗口）。原窗口高度超出主屏工作区时会被 Windows 贴合（1394→1381，差 13px）。
+  - `record --duration 3`（30fps）：`placed_on_secondary=true`、98 帧 / 3.27s、`failed_frames=0`、视频 492×876、内容铺满 0.99；结束后 `IsIconic=true`、窗口原位、前台窗口不变。
+  - `run` 精简场景（30fps）：7/7 PASS、543 帧 / 18.1s、`failed_frames=0`、`placed_on_secondary=true`；结束后前台窗口不变、正常位置与渲染区尺寸保持最小化状态。
+  - 单屏（无副屏）分支未单独实测。
 - **为什么不用旧方案**：
-  - `gdigrab -i desktop` 抓的是桌面合成画面，MuMu 被遮挡时会录到盖在上面的窗口，必须置顶+抢前台（用户没法干别的）。
+  - `gdigrab -i desktop` 抓桌面合成画面，MuMu 被遮挡时会录到盖在上面的窗口，必须置顶+抢前台。
   - `gdigrab -i hwnd=...` 只抓到窗口外框标题栏，GPU 渲染区全黑；窗口可见时 `PrintWindow(flag=2)` 正常，flag=0 渲染区全黑。
   - 窗口最小化时直接 `PrintWindow` 返回 0 / 全黑，必须先无激活恢复。
   - `hide_window` 后窗口隐藏、`PrintWindow` 抓不到（0 像素），`show_window` 可恢复。
-- **限制**：录制中改窗口大小/旋转/手动最小化/锁屏会让画面冻结或尺寸不匹配；`hide_window` 状态报错；不含系统音频（dshow 仅有 `麦克风 (Realtek(R) Audio)`，无立体声混音）。
-- **性能/尺寸**：实测 746×1328 @10fps H.264 约 0.5~0.75 MB / 30s；奇数宽高用 `scale=trunc(iw/2)*2:trunc(ih/2)*2` 修正；64 位下 GDI/Win32 句柄已设置 ctypes `argtypes/restype`，避免句柄截断。
+- **限制**：录制中改窗口大小/旋转/手动最小化/锁屏会让画面冻结或尺寸不匹配；`hide_window` 状态报错；不含系统音频（dshow 仅有 `麦克风 (Realtek(R) Audio)`，无立体声混音）；副屏 DPI/缩放与主屏不同时 MuMu 自适应缩小，录屏分辨率随之变低（当前副屏 96dpi 约 492×876，设备截图仍 1080×1920）。
 
 ### 4. App 行为观察（通用）
 

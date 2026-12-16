@@ -62,6 +62,117 @@ if os.name == "nt":
     _g32.DeleteDC.argtypes = [_wt.HDC]
     _g32.GetDIBits.argtypes = [_wt.HDC, _wt.HBITMAP, ctypes.c_uint, ctypes.c_uint,
                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint32), ("rcMonitor", _RECT),
+                    ("rcWork", _RECT), ("dwFlags", ctypes.c_uint32)]
+
+    class _WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                    ("showCmd", ctypes.c_uint32), ("ptMinPosition", _POINT),
+                    ("ptMaxPosition", _POINT), ("rcNormalPosition", _RECT)]
+
+    _u32.GetWindowPlacement.argtypes = [_wt.HWND, ctypes.c_void_p]
+    _u32.GetWindowPlacement.restype = _wt.BOOL
+    _u32.EnumDisplayMonitors.argtypes = [_wt.HDC, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    _u32.EnumDisplayMonitors.restype = _wt.BOOL
+    _u32.GetMonitorInfoW.argtypes = [_wt.HANDLE, ctypes.c_void_p]
+    _u32.GetMonitorInfoW.restype = _wt.BOOL
+
+
+def list_monitors():
+    if os.name != "nt":
+        return []
+    mons = []
+    PROC = ctypes.WINFUNCTYPE(_wt.BOOL, _wt.HANDLE, _wt.HDC, ctypes.POINTER(_RECT), ctypes.c_void_p)
+
+    def _cb(hmon, hdc, lprect, lparam):
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if _u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            mons.append({
+                "rect": [mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom],
+                "work": [mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom],
+                "primary": bool(mi.dwFlags & 1),
+            })
+        return True
+
+    _u32.EnumDisplayMonitors(0, 0, PROC(_cb), 0)
+    return mons
+
+
+def _secondary_work_area():
+    """First non-primary monitor work area (the '副屏'), or None if single screen."""
+    for m in list_monitors():
+        if not m["primary"]:
+            return m["work"]
+    return None
+
+
+def _ensure_dpi_aware():
+    """Use Per-Monitor-V2 DPI awareness so cross-monitor coords are physical."""
+    if os.name != "nt" or _CACHE.get("dpi_aware"):
+        return
+    _CACHE["dpi_aware"] = True
+    try:
+        fn = ctypes.windll.user32.SetProcessDpiAwarenessContext
+        fn.argtypes = [ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        if fn(ctypes.c_void_p(-4)):          # PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _move_window_noactivate(hwnd, x, y, w=None, h=None):
+    # do not activate (does not steal the user's focus). Without w/h keep
+    # size; with w/h also resize (used when restoring the original rect).
+    if w is None or h is None:
+        _u32.SetWindowPos(hwnd, 0, int(x), int(y), 0, 0,
+                          0x0001 | 0x0004 | 0x0010)  # NOSIZE | NOZORDER | NOACTIVATE
+    else:
+        _u32.SetWindowPos(hwnd, 0, int(x), int(y), int(w), int(h),
+                          0x0004 | 0x0010)           # NOZORDER | NOACTIVATE
+
+
+def _wait_window_stable(main_hwnd, render_hwnd, settle=0.8, timeout=4.0):
+    """Wait until window rect + render client rect stop changing for `settle`s."""
+    u = ctypes.windll.user32
+    r = _RECT()
+    c = _wt.RECT()
+    last = None
+    t0 = time.perf_counter()
+    since = t0
+    while True:
+        u.GetWindowRect(main_hwnd, ctypes.byref(r))
+        u.GetClientRect(render_hwnd, ctypes.byref(c))
+        st = (bool(u.IsIconic(main_hwnd)), (r.left, r.top, r.right, r.bottom),
+              (c.right, c.bottom))
+        now = time.perf_counter()
+        if st != last:
+            last = st
+            since = now
+        elif now - since >= settle:
+            return st
+        if now - t0 >= timeout:
+            return last
+        time.sleep(0.02)
 KEYS = {
     "back": 4, "home": 3, "enter": 66, "delete": 67, "del": 67,
     "tab": 61, "menu": 82, "power": 26, "volume_up": 24,
@@ -681,7 +792,9 @@ class PrintWindowCapture:
     Works even when MuMu is covered by other windows / sits off-screen; it
     does NOT need foreground or topmost (so the user can keep working).
     If MuMu is minimized, it is restored with SW_SHOWNOACTIVATE (foreground
-    window unchanged) and re-minimized on close.
+    window unchanged). On multi-monitor setups the restored window is moved
+    to the secondary monitor (so it does not pop up over the user's primary
+    work); on close it is moved back to its original position and re-minimized.
     """
 
     class _BIH(ctypes.Structure):
@@ -695,8 +808,8 @@ class PrintWindowCapture:
     def __init__(self, instance):
         if os.name != "nt":
             raise RuntimeError("window capture is Windows-only")
+        _ensure_dpi_aware()
         u, g = ctypes.windll.user32, ctypes.windll.gdi32
-        u.SetProcessDPIAware()
         info = instance_info(instance)
         main_s = info.get("main_wnd")
         ren_s = info.get("render_wnd") or main_s
@@ -705,23 +818,42 @@ class PrintWindowCapture:
         self.main = int(main_s, 16)
         self.hwnd = int(ren_s, 16)
         self.remin = False
+        self.moved = False
+        self.orig_rect = None
         if u.IsIconic(self.main):
+            wp = _WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(_WINDOWPLACEMENT)
+            if u.GetWindowPlacement(self.main, ctypes.byref(wp)):
+                rc0 = wp.rcNormalPosition
+                if rc0.right > rc0.left and rc0.bottom > rc0.top:
+                    self.orig_rect = (rc0.left, rc0.top, rc0.right, rc0.bottom)
             u.ShowWindow(self.main, 4)      # SW_SHOWNOACTIVATE: no focus steal
             self.remin = True
-            time.sleep(0.6)
-        if not u.IsWindowVisible(self.hwnd):
-            u.ShowWindow(self.main, 4)
-            time.sleep(0.4)
+            work = _secondary_work_area()
+            if self.orig_rect and work:
+                # Move to the secondary monitor immediately so a minimized
+                # MuMu does not pop up over the user's primary work. Crossing
+                # monitors with different DPI lets Qt re-layout the window;
+                # wait until window/render sizes settle before capturing.
+                orig = self.orig_rect
+                ow, oh = max(1, orig[2] - orig[0]), max(1, orig[3] - orig[1])
+                tx = work[0] + max(0, ((work[2] - work[0]) - ow) // 2)
+                ty = work[1] + max(0, ((work[3] - work[1]) - oh) // 2)
+                self.moved = True
+                _move_window_noactivate(self.main, tx, ty)
+                _wait_window_stable(self.main, self.hwnd, 0.8, 4.0)
+            else:
+                _wait_window_stable(self.main, self.hwnd, 0.3, 2.0)
         if u.IsIconic(self.main) or not u.IsWindowVisible(self.hwnd):
-            self._reminimize()
+            self.close()
             raise RuntimeError(
-                "MuMu window is minimized/hidden and cannot be captured; "
+                "MuMu window is hidden/minimized and cannot be captured; "
                 "show it once (MuMuManager control -v N show_window)")
         rc = _wt.RECT()
         u.GetClientRect(self.hwnd, ctypes.byref(rc))
         self.w, self.h = rc.right, rc.bottom
         if self.w <= 0 or self.h <= 0:
-            self._reminimize()
+            self.close()
             raise RuntimeError("bad render window size %dx%d" % (self.w, self.h))
         self.hdc = u.GetDC(self.hwnd)
         self.mdc = g.CreateCompatibleDC(self.hdc)
@@ -750,8 +882,34 @@ class PrintWindowCapture:
             self.remin = False
             try:
                 ctypes.windll.user32.ShowWindow(self.main, 6)  # SW_MINIMIZE
+                time.sleep(0.2)
             except Exception:
                 pass
+
+    def _restore_window_state(self):
+        u = ctypes.windll.user32
+        if self.moved and self.orig_rect:
+            l, t, r, b = self.orig_rect
+            ow, oh = max(1, r - l), max(1, b - t)
+            try:
+                # Close order matters: hide on the secondary FIRST, move the
+                # hidden window back to its original primary rect, then
+                # re-minimize. That way the user never sees it pop up on the
+                # primary screen when recording ends.
+                u.ShowWindow(self.main, 0)          # SW_HIDE
+                time.sleep(0.12)
+                _move_window_noactivate(self.main, l, t, ow, oh)
+                time.sleep(0.9)
+                rr = _RECT()
+                u.GetWindowRect(self.main, ctypes.byref(rr))
+                if (rr.left, rr.top, rr.right, rr.bottom) != self.orig_rect:
+                    # cross-DPI move scaled the window; enforce target rect
+                    _move_window_noactivate(self.main, l, t, ow, oh)
+                    time.sleep(0.4)
+            except Exception:
+                pass
+            self.moved = False
+        self._reminimize()  # SW_MINIMIZE: back to taskbar-minimized, not on desktop
 
     def close(self):
         if getattr(self, "mdc", None):
@@ -764,7 +922,7 @@ class PrintWindowCapture:
             except Exception:
                 pass
             self.mdc = None
-        self._reminimize()
+        self._restore_window_state()
 
 
 def _raw_ffmpeg_cmd(ff, w, h, fps, out):
@@ -802,7 +960,8 @@ def cmd_record(args):
                 die("window capture failed: %s" % (rec.err or "unknown"))
             meta = {"method": "window", "width": rec.w, "height": rec.h,
                     "size": os.path.getsize(out), "fps": rec.fps,
-                    "frames": rec.frames, "failed_frames": rec.failed_frames}
+                    "frames": rec.frames, "failed_frames": rec.failed_frames,
+                    "placed_on_secondary": rec.placed_on_secondary}
     except Exception as e:
         die(str(e))
     meta.update({"ok": True, "path": out, "duration": round(time.time() - t0, 2)})
@@ -991,7 +1150,7 @@ class WindowRecorder:
     focus steal).
     """
 
-    def __init__(self, instance, out, fps=10):
+    def __init__(self, instance, out, fps=30):
         self.proc = None
         self.cap = None
         self.thread = None
@@ -1000,6 +1159,7 @@ class WindowRecorder:
         self.fps = max(1, int(fps))
         self.frames = 0
         self.failed_frames = 0
+        self.placed_on_secondary = False
         self.w = self.h = 0
         self._t0 = time.perf_counter()
         self.stop_ev = threading.Event()
@@ -1009,6 +1169,7 @@ class WindowRecorder:
             return
         try:
             self.cap = PrintWindowCapture(instance)
+            self.placed_on_secondary = bool(self.cap.moved)
             self.w, self.h = self.cap.w, self.cap.h
             cmd = _raw_ffmpeg_cmd(ff, self.w, self.h, self.fps, out)
             self.proc = subprocess.Popen(
@@ -1256,7 +1417,8 @@ def cmd_run(args):
         "video": {"ok": video_ok, "path": video_path if video_ok else None,
                   "error": (rec.err if rec and not video_ok else None),
                   "frames": rec.frames if rec else None, "fps": rec.fps if rec else None,
-                  "failed_frames": rec.failed_frames if rec else None},
+                  "failed_frames": rec.failed_frames if rec else None,
+                  "placed_on_secondary": rec.placed_on_secondary if rec else None},
         "logcat": log_info, "result_md": md_path,
         "elapsed": round(time.time() - t_all, 2), "steps": results,
     }, 0 if ok else 2)
@@ -1333,7 +1495,7 @@ def build_parser():
     sp.add_argument("--duration", type=float, default=10)
     sp.add_argument("--method", choices=["auto", "adb", "window"], default="auto")
     sp.add_argument("--bitrate", type=int, default=6000000)
-    sp.add_argument("--fps", type=int, default=10)
+    sp.add_argument("--fps", type=int, default=30)
 
     sp = add("logs", cmd_logs, "dump logcat to file (optional regex filter)")
     sp.add_argument("out")
@@ -1345,7 +1507,7 @@ def build_parser():
     sp.add_argument("scenario")
     sp.add_argument("--out", default=None, help="output dir (default evidence/<timestamp>-<name> under cwd)")
     sp.add_argument("--no-record", action="store_true", help="skip video recording")
-    sp.add_argument("--fps", type=int, default=10)
+    sp.add_argument("--fps", type=int, default=30)
     return p
 
 
