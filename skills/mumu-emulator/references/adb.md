@@ -1,6 +1,9 @@
 # adb 连接与常用操作
 
-自带 adb：`<安装目录>\nx_main\adb.exe`（本机 6.8.8.0 附带 Android Debug Bridge 1.0.41 / 36.0.0）。老版本在 `<安装目录>\shell\adb.exe`，更老的 MuMu6 是 `Nemu\vmonitor\bin\adb_server.exe`。用自带的，避免和系统里别的 adb 版本互抢 server。
+adb 二进制**整个会话固定用一个**，不同版本交替调用会互杀 server（典型现象：每条命令都重拉 server、下一条立刻 `device not found`）。
+
+- MuMu 自带：`<安装目录>\nx_main\adb.exe`（本机 6.8.8.0 附带 Android Debug Bridge 1.0.41）。老版本在 `<安装目录>\shell\adb.exe`，更老的 MuMu6 是 `Nemu\vmonitor\bin\adb_server.exe`。
+- **优先用 SDK 的 adb**（本机 `%ANDROID_HOME%\platform-tools\adb.exe`）：`mumu.py` 依次尝试 `--adb` / `MUMU_ADB` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` → PATH 的 adb → MuMu 自带。灵犀项目实测 MuMu 自带 adb 每条命令都会重拉 server，项目内统一用 SDK adb。VS Code / flutter / Android Studio 也配成同一个 adb。
 
 ## 一、连接
 
@@ -158,6 +161,8 @@ Android 多用户实现，包名相同，靠 `--user` 区分：主用户 `0`，�
 & $adb -s $dev shell input text hello              # ASCII 直接可用
 & $adb -s $dev shell input text 中文测试abc         # 中文在 Android 15 引擎上也实测可用
 & $mgr adb -v 0 -c input_text 中文可以              # 编码敏感时的替代路径
+# 空格：Android 15 引擎上 `input text "a b"` 或 %s 都不会变成空格（实测 %s 原样输入）；
+# 用 mumu.py type（逐段 input text + keyevent 62 KEYCODE_SPACE），或手动 input keyevent 62
 & $adb -s $dev shell input tap 540 960
 & $adb -s $dev shell input swipe 540 1400 540 400        # 默认 100ms
 & $adb -s $dev shell input swipe 540 1400 540 400 800    # 指定滑动时长
@@ -191,13 +196,17 @@ Android 多用户实现，包名相同，靠 `--user` 区分：主用户 `0`，�
 
 ## 六、截图 / 录屏
 
+日常直接用 `mumu.py shot` / `mumu.py record` / `mumu.py run`（内部处理输出路径、尺寸、置顶和证据目录）。原始 adb 命令：
+
 ```powershell
 & $adb -s $dev shell screencap -p /sdcard/shot.png
-& $adb -s $dev pull /sdcard/shot.png D:\tmp\shot.png      # 实测 1920x1080、约 1.8MB PNG
+& $adb -s $dev pull /sdcard/shot.png D:\tmp\shot.png      # 实测 2026-12-16 为 1080x1920 PNG
 
 & $adb -s $dev shell screenrecord --time-limit 10 /sdcard/v.mp4   # 到点自停，不用 Ctrl+C
 & $adb -s $dev pull /sdcard/v.mp4 D:\tmp\v.mp4
 ```
+
+**录屏实测（MuMu 6.8.8.0 / Android 15 引擎，2026-12-16）**：`adb shell screenrecord` 无论 3s 还是 5s，`--verbose` 都只输出 `recorded 1 frames`，落盘 MP4 只有 1 帧（`ffprobe -count_frames` 为 1，时长 0），**不能用于验收**。可靠方式是 PC 侧 ffmpeg 抓 MuMu 窗口（`mumu.py record` 默认，见 `references/app-verification.md`）。
 
 **PowerShell 注意**：`adb exec-out screencap -p > x.png` 在 PS 5.1 里会被写成 UTF-16 而损坏 PNG。要一步到位就用 `cmd /c "adb -s <dev> exec-out screencap -p > D:\tmp\shot.png"`，否则走「先落盘再 pull」。
 

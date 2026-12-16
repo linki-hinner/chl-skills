@@ -1,0 +1,105 @@
+# App 实机验证：从“会用模拟器”到“交出可信证据”
+
+本文件是 `scripts/mumu.py` 的方法论补充。目标是让 agent 在 MuMu 里替用户走完真实用户路径，并产出**能复核的截图/录屏/日志证据**，而不是只跑通命令。
+
+## 1. 验证循环
+
+```text
+读项目 profile → 自检 → 感知（前台/控件树/截图）→ 操作 → 等待+断言 → 截图/录屏 → 核对证据 → 汇报
+```
+
+- **项目 profile**：包名、启动 Activity、首页锚点文案、登录态要求、测试账号、不可点的危险按钮。写在项目文档里，skill 不写死任何 App。
+- **先用文本树，后看图**：`ui` 输出 `文本 | 中心坐标 | bounds | clickable/focused | 类型`，比让模型读整张 1080×1920 截图便宜且精确；只有没文本的界面或要确认视觉结果（弹窗、错误提示、图片）才 `shot` 后看图。
+- **先定位再操作**：`tap-text` 按文本/content-desc 找到节点中心再点，不手写坐标；多匹配时先 `--dry-run` 或 `ui --find` 看清所有候选，再 `--index`。
+- **每步都有断言**：点了以后用 `wait-text` 等目标页文案出现；输入后用 `ui --find` 确认文字进了输入框；页面变化后 `wait-stable` 再截图。不要“点了就当成功”。
+- **要看见失败**：`run` 任一步失败会截 `99_failure.png` 并生成 FAIL 的 `result.md`；汇报时贴失败步骤、截图、相关 logcat，不猜原因。
+
+## 2. 等待策略
+
+| 场景 | 用什么 | 备注 |
+|---|---|---|
+| 等某个文案/按钮出现 | `wait-text "文案" --timeout N` | 默认 15s；冷启动 debug 大包给 30~35s |
+| 等页面切换/动画结束 | `wait-stable --settle 1.5` | 连续截图 MD5 相同达到 settle 秒才算稳定 |
+| 等固定时间（如 toast/网络） | `sleep` 步骤或 `Start-Sleep` | 尽量少用，优先 wait-text |
+| 步骤后立即截图 | `wait-stable` 后 `shot` | 避免截到过渡帧 |
+
+- `uiautomator dump` 在白屏/转场/通话等场景可能报 `ERROR: null root node`：脚本会自动重试，仍失败就等 `wait-stable` 后再试或改用截图。
+- 模拟器刚启动：`ensure` 轮询 `is_android_started`（冷启动可到 220s，热启动约 20s）。
+- App 被 `force-stop` 后首次启动：白屏可能持续十几秒，`wait-text` 超时给 35s。
+
+## 3. 定位与输入要点
+
+- **坐标基准**：`shot`/`screencap` 的实际像素尺寸，不是 `wm size` 的 Physical size；旋转后尺寸会变，`doctor` / `shot` 输出里有宽高。
+- **匹配规则**：`tap-text` 默认在 `text` 和 `content-desc` 里做子串匹配，`--exact` 精确匹配；命中多个时按控件树顺序取第一个，`--index` 选第 N 个。Flutter/自绘控件常常把按钮文案放在 `content-desc`（如 `Button`），也能匹配。
+- **匹配可能命中非预期控件**：卡片容器和内部按钮的文案可能都包含同一个词，点击容器和点按钮的行为不同。关键操作前用 `ui --find` / `--dry-run` 看 `bounds` 和 `clickable`。
+- **输入**：`type "你好 world 123"` 支持中文和空格（空格用 KEYCODE_SPACE 逐段输入）。输入前先点输入框确认 `focused`；输入后用 `ui --find` 再验证一次。要清空输入框：点输入框后发 `key` 的 `delete` 若干次，或 `input keyevent 123` 移到末尾再删。
+- **返回**：`key back` 有时会退出 App 或关抽屉/弹窗，不等于“回上一页”；每步后仍要 `foreground` / `wait-text` 校验实际落在哪里。
+- **启动**：`launch pkg` 走 `monkey -p pkg -c LAUNCHER 1`；debug 包可能有额外 LAUNCHER 入口（如 LeakCanary），会随机进调试页。用 `launch pkg --activity .ui.MainActivity` 显式启动（`run` 场景支持顶层 `activity`）。`run` 的 `launch` 用 `am start -a MAIN -c LAUNCHER -n pkg/activity`。
+- **语音/相机/WebView**：语音按键无法用 adb 真说；优先走同页面的文字输入框。WebView 页面控件树可能不完整，必要时先截图看布局再按坐标操作。
+
+## 4. 场景编写建议（`run`）
+
+1. 场景名/包名/Activity 放顶层；`record: true`；日志过滤按项目改。
+2. 首步 `launch` → `wait-text` 首页锚点（timeout 30~35）→ `wait-stable` → `shot`。
+3. 每个关键页面：`tap-text` → `wait-text` 断言新页面文案 → `wait-stable` → `shot`。
+4. 有输入/选择/开关：操作后加 `shot` 或 `ui --find` 验证状态真的变了。
+5. 返回路径也验证：`key back` → `wait-text` → `shot`，确保回到预期页面。
+6. 结尾让 App 停在安全/初始页面；若场景动了数据或登录态，要设计恢复步骤。
+7. 场景是 JSON（UTF-8），文件放项目目录的证据/测试流程下，例如 `<project>\test-scenarios\smoke.json`。
+
+### 证据包自查
+
+汇报前逐条确认：
+
+- [ ] `result.md` 中结果 PASS、步数齐全、没有跳过
+- [ ] `video.mp4` 能被 ffprobe 解出、时长覆盖整段流程、帧数 ≈ 时长×15（`-count_frames`）
+- [ ] 从录屏中间抽 1~2 帧确认拍到的是目标 App（不是被别的窗口遮挡/黑屏）
+- [ ] 关键截图（`NN_*.png`）内容正确，不是白屏/旧图
+- [ ] 没有多余的临时文件留在设备或宿主目录
+
+抽帧核对示例：
+
+```powershell
+ffprobe -v error -select_streams v:0 -count_frames -show_entries "stream=width,height,nb_read_frames:format=duration" -of default=nw=1 evidence\video.mp4
+ffmpeg  -hide_banner -loglevel error -y -ss 8 -i evidence\video.mp4 -frames:v 1 evidence\check_8s.png
+```
+
+## 5. 录屏机制与排错
+
+`record` / `run` 的 `window` 方式（默认）：
+
+- 找到 MuMu 实例主窗口 + 渲染窗口句柄，用 Win32 `ShowWindow` + `SetWindowPos(HWND_TOPMOST)` + `SetForegroundWindow` 把 MuMu 置顶，然后 ffmpeg `gdigrab -i desktop -offset_x ... -offset_y ... -video_size ...` 只抓该窗口区域；录完恢复非置顶。
+- 宽度/高度为奇数时 libx264 会报错，脚本用 `scale=trunc(iw/2)*2:trunc(ih/2)*2` 自动修正（如 747→746）。
+- 结果约为 15fps H.264 MP4（Windows 上实测 747×1328 → 746×1328），适合贴给用户直接播放；不支持系统内部音频。
+- **窗口必须未被最小化且不被其它顶置窗口遮挡**。脚本会先把 MuMu 置顶；录制期间不要手动切换窗口或锁屏/睡眠。
+- 如果你看到录屏画面是聊天框/编辑器/黑屏：说明抓到的不是 MuMu——确认 `MuMuManager control -v N show_window` 有效、窗口没有移出屏幕可见范围（多显示器负坐标区域要小心），然后重录。
+- 为什么不用 `-i hwnd=...`：实测只抓到窗口外框，GPU 渲染区域全黑；为什么不用 adb `screenrecord`：本机 MuMu Android 15 引擎实测任意时长只输出 1 帧。`--method adb` 仅在其他环境备用（时长超过 170s 会分段并用 ffmpeg concat）。
+- `record --duration N` 是阻塞命令，适合单独用或后台起（agent 后台 shell）；会多出 1~3s 启动/收尾开销，录制时长要覆盖操作。`run` 则在单进程内同步录完整个场景，时长刚好覆盖步骤，推荐验收用。
+
+## 6. 证据与汇报模板
+
+证据目录约定（`cwd/evidence/<timestamp>-<name>/` 或 `run --out` 指定，建议放项目目录）：
+
+```text
+evidence/20261216-104500-smoke/
+├── video.mp4
+├── 04_home.png
+├── 07_settings.png
+├── 10_back_home.png
+├── logcat.txt
+└── result.md
+```
+
+汇报时给用户：
+
+- 结论：通过 / 失败，对应哪条需求
+- 证据目录路径、`result.md`、`video.mp4` 与关键截图文件名
+- 操作路径（步骤清单）和每步断言依据
+- 若失败：失败步骤、`99_failure.png`、`logcat.txt` 里的关键报错、是否环境问题
+
+## 7. 实机验证安全红线
+
+- 不擅自卸载/重装/清数据/退出登录；必须做时先备份并征得同意。
+- 不点真实副作用按钮（发送/拨号/支付/删除/提交）；需要用测试账号或先确认。
+- 任务结束把 App 留在初始/安全页面。
+- 清理 `/sdcard` 临时 dump/截图/录屏；本地证据目录保留给用户，但不要上传/外传含个人数据的截图或录屏。

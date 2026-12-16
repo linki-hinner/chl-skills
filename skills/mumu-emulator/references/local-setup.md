@@ -1,6 +1,8 @@
-# 本机实测记录（2026-11-26，MuMu 6.8.8.0 / Android 15 引擎）
+# 本机实测记录（2026-11-26 首测；2026-12-16 复验，MuMu 6.8.8.0 / Android 15 引擎）
 
 本文件是 `mumu-emulator` 的实验台账：哪些是在这机器上真跑出来的，哪些还是官方文档转述。版本升级或换机器后请重跑一遍关键项。
+
+> 2026-12-16 复验新增：`scripts/mumu.py` 工具层全部子命令、`run` 场景与证据包、ffmpeg 窗口录屏、adb 选择冲突、冷启动白屏时长。最新结论见〈六〉；与旧条目冲突处以〈六〉为准。
 
 ## 一、环境
 
@@ -18,7 +20,7 @@ InstallLocation : C:\Program Files\Netease\MuMu
 
 | 项 | 值 |
 |---|---|
-| 管理器 / adb | `nx_main\MuMuManager.exe`、`nx_main\mumu-cli.exe`（同版本）、`nx_main\adb.exe` |
+| 管理器 / adb | `nx_main\MuMuManager.exe`、`nx_main\mumu-cli.exe`（同版本）、`nx_main\adb.exe`；本机 `ANDROID_HOME=F:\agent-workbench\lingxi\Android\Sdk`，`mumu.py` 优先用 SDK 的 `platform-tools\adb.exe`（见〈六〉） |
 | 管理器版本 | `{"version": "6.8.8.0"}` |
 | 主程序（nx_main） | 1.8.8.5891 |
 | 安卓引擎 | `mumu15` → Android 15.0，引擎 15.8.8.5893，目录 `nx_device\15.0\` |
@@ -27,7 +29,7 @@ InstallLocation : C:\Program Files\Netease\MuMu
 | 共享文件夹 | `C:\Users\<用户名>\Documents\MuMu共享文件夹`（内含 `Screenshots\`） |
 | 桥接驱动目录 | `C:\Program Files\MuMuVMMVbox\Hypervisor` |
 | 虚拟硬件 | V2364A / vivo / Android 15 / x86_64 / Adreno 640 / GLES 3.2 |
-| 默认显示 | `tablet.1`，override `1920x1080` @280dpi（`wm size` 报 base 1080x1920） |
+| 当前显示（2026-12-16） | `screencap` 1080×1920（竖屏；`wm size` 报 Physical 1080x1920）；早期快照为 override 1920×1080，`rotate` 会在两方向切换，坐标以 `doctor`/`shot` 当时输出为准 |
 
 管理器子命令（`MuMuManager.exe -h`）：`version, info, create, clone(copy), upgrade, delete, rename, import, export, control, setting, adb, simulation, sort, driver, log, sh, main`。官方文档页只写到 `setting` + `adb`，其余是较新版本新增的。
 
@@ -73,8 +75,8 @@ emulator-5554   device     # 索引 0 的别名入口
 
 | 项 | 实测 |
 |---|---|
-| `screencap -p` | PNG **1920×1080**，约 1.86 MB |
-| `screenrecord --time-limit 10` | 到点自停，5s 静态画面约 30 KB |
+| `screencap -p` | 2026-12-16：PNG **1080×1920**（竖屏）约 0.5 MB；早期横屏快照 1920×1080 约 1.86 MB |
+| `screenrecord`（2026-12-16 更正） | **不可用**：3s/5s 都只录到 1 帧（`--verbose`: `recorded 1 frames in N seconds`，ffprobe `nb_read_frames=1`、duration 0）。录屏改用 ffmpeg 抓 MuMu 窗口（〈六〉） |
 | `tool func -n screenshot` | 存到 `Documents\MuMu共享文件夹\Screenshots\MuMu-20261126-160355-307.png` |
 | `hide_window` 后 `screencap` | 仍正常（文件 34 KB） |
 | `tool func -n rotate` | override 在 `1920x1080` ↔ `1080x1920` 间切换，`wm size` 的 Physical 不变 |
@@ -92,6 +94,7 @@ emulator-5554   device     # 索引 0 的别名入口
 | `adb shell input text hello123` | `hello123` ✅ |
 | `MuMuManager adb -v 0 -c input_text 中文测试abc` | `中文测试abc` ✅ |
 | `adb shell input text 中文测试abc` | `中文测试abc` ✅（官方文档"不支持中文"已过时） |
+| `input text "你好%sworld"`（2026-12-16） | 输入框显示 `你好%sworld`：`%s` **不会**变空格（原样输入）。`mumu.py type` 对空格逐段发 `input keyevent 62`（`你好 world 123` ✅） |
 | `MuMuManager sh -v 0 -c "input text 中文sh"` | `中文sh` ✅ |
 | PowerShell 5.1 跑无 BOM UTF-8 `.ps1` 传中文 | ❌ 参数变 `涓枃娴嬭瘯`（脚本被按 GBK 读） |
 
@@ -184,3 +187,45 @@ $ mgr adb -v 0 -c go_home                                  → 前台回到 app.
 - 正文后面粘几百条「相关文章」，按 `文章已到底` 截断。
 - 很多步骤只在图里（`nie.res.netease.com` 的 png/jpg），文字通常够用。
 - 官方文档与实测冲突时，**以本文件实测为准**（root 开关、remount、中文输入三处已证伪文档）。
+
+## 六、2026-12-16 复验：mumu.py 工具层与实机验证
+
+环境：MuMu 6.8.8.0 / Android 15，实例 0（adb `127.0.0.1:16384`），app 在跑（`com.aspire.jiutian` 12580 debug 包）；`ffmpeg 9.1 essentials` 已装在 `F:\utils\ffmpeg\bin\`（`ffprobe.exe`、`ffplay.exe` 同目录）。
+
+### 1. adb 选择（与旧文档冲突的修正）
+
+- 本机 `ANDROID_HOME` / `ANDROID_SDK_ROOT` = `F:\agent-workbench\lingxi\Android\Sdk`，PATH 上的 `adb` 也是 SDK 的 `platform-tools\adb.exe`；版本与 MuMu 自带 adb 同为 `1.0.41`。
+- 灵犀项目文档实测“MuMu 自带 adb 每条命令重拉 server、下一条 device not found”，项目统一用 SDK adb。`mumu.py` 的查找顺序：`--adb` / `MUMU_ADB` → `ANDROID_HOME` / `ANDROID_SDK_ROOT` 的 platform-tools → PATH → MuMu 自带。**不要在同一会话混用两个 adb 二进制**。
+
+### 2. `scripts/mumu.py` 实测矩阵（全部通过）
+
+| 子命令 | 实测结果 |
+|---|---|
+| `doctor` | 输出安装目录、manager 版本、选中的 adb、ffmpeg 路径版本、实例状态、前台 `com.aspire.jiutian/.ui.main.MainActivity`、`screen=1080x1920`、`/data` 剩余、`wm size` |
+| `ensure` / `foreground` | 连接 16384 成功；前台 JSON 正常 |
+| `shot` | `adb exec-out screencap -p` 直写 PNG，1080×1920，503 KB；解析 PNG 头宽高，无需 PIL |
+| `ui` / `ui --json` / `ui --find` | `uiautomator dump /sdcard/window_dump.xml` + `cat`，输出 `文本 \| 中心 \| bounds \| flags \| 类型`；12580 首页/调试页节点完整（含 content-desc 按钮） |
+| `tap-text` / `--dry-run` / `--index` | 点中「调试工具」(108,1727) 打开调试工具页；`--json` 支持 Content-desc 匹配 |
+| `tap` / `swipe` / `key` | `tap 540 300` 取消防输入框焦点；`swipe 700 1100 250 1100` 滑动轮播；`key back` 关闭调试页/抽屉 |
+| `type` | `你好 world 123` 正确输入到系统设置搜索框（中文+空格）；`%s` 字面量问题已用 keyevent 62 解决 |
+| `launch` / `launch --activity` | monkey 正常；**坑**：该 debug 包含 LeakCanary 的 LAUNCHER Activity，`monkey -p com.aspire.jiutian` 可能进 `leakcanary.internal.activity.LeakLauncherActivity`，用 `--activity .ui.main.MainActivity`（`am start -n`）才稳定 |
+| `wait-text` / `wait-stable` | 正常；切页后 `wait-text` 3~6s 命中；`wait-stable` 连续截图 MD5 判稳 |
+| `logs` | `logcat -d -t N` 落盘，regex 过滤；本次过滤词 `flutter\|lingxi\|FATAL` 命中 0 行（正常） |
+| `record --method window`（默认 auto） | **可用**：ffmpeg gdigrab 抓 MuMu 渲染窗口；实测 747×1328 自动修正为 746×1328、15fps、h264、时长准确 |
+| `record --method adb` | **不可用**：screenrecord 只有 1 帧（见上），仅保留给其它引擎；>170s 会分段 |
+| `run scenario.json --out DIR` | 10 步场景 PASS（launch→wait-text→wait-stable→shot→tap-text→wait-text→shot→back→wait-text→shot）：`video.mp4` 393 帧 / 26.2s / 1.3 MB、4 张 PNG、`logcat.txt`、`result.md`；抽帧 16s 确认录到调试工具页 |
+
+### 3. 录屏（ffmpeg 抓 MuMu 窗口）踩坑记录
+
+- **必须置顶/前台**：`gdigrab -i desktop -offset_x/-offset_y/-video_size` 抓的是桌面合成结果；MuMu 被别的窗口盖住时录到的是盖在上面的窗口。首次未置顶的测试就录到了编辑器。`record`/`run` 现在用 Win32 `ShowWindow(SW_RESTORE)` + `SetWindowPos(HWND_TOPMOST)` + `SetForegroundWindow`（主窗口 hwnd 来自 `info` 的 `main_wnd`），抓 `render_wnd` 的矩形，结束恢复 `HWND_NOTOPMOST`。置顶后复测 26s 场景，抽帧确认始终是 12580 页面。
+- **不能用 `-i hwnd=0x...`**：实测只抓到 MuMu 外框标题栏，GPU 渲染区域全黑（GDI 拿不到硬件加速表面）。
+- **最小化窗口**：主窗口矩形在 (-32000,-32000) 时不可抓；`_window_rect` 会先 `MuMuManager control -v N show_window`。
+- **奇数宽高**：libx264 报 `width not divisible by 2 (747x1328)`；加 `-vf scale=trunc(iw/2)*2:trunc(ih/2)*2`。
+- **音频**：dshow 仅有 `麦克风 (Realtek(R) Audio)` 输入，无立体声混音，窗口录屏默认无声音。
+- **ffmpeg 交互停止**：`Popen(stdin=PIPE)` 启动后写 `q\n` 可优雅收尾 MP4（`run` 用此方式让录屏时长刚好覆盖场景步骤）。
+
+### 4. App 行为观察（通用）
+
+- `force-stop` 后冷启动 12580 debug 包：白屏约 15 秒才出首帧（`wait-stable`/`wait-text` 超时给 30~35s）；`uiautomator dump` 在白屏期间报 `null root node`，恢复后正常。
+- App 内 `key back` 行为依赖页面：首页可能关抽屉/退出，调试页返回首页；每步后要用 `foreground` / `wait-text` 验证落在哪，不能假设。
+- `record`/`run` 的 `launch` 用 `am start -n` 显式 Activity 时，若进程被系统杀掉会重新冷启动（白屏十几秒）；进程还在时只是把任务切回前台（约 1s）。
