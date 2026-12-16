@@ -1,6 +1,6 @@
 ---
 name: mumu-emulator
-description: 用命令行驱动 Windows 上的网易 MuMu 模拟器做开发、自动化与实机验收：自带 scripts/mumu.py 一键完成自检、连 adb、截图、读控件树、按文字点按、输入、等待、录屏、拉日志，或用 JSON 场景跑完整流程并产出录屏/截图/日志/result.md 证据包；同时覆盖 MuMuManager 多开实例管理、装包、配置、root、hosts、桥接、抓包、脚本编辑器。当用户提到 MuMu、模拟器、给模拟器装包/截图/录屏、实机测试、验收、复现 bug、验证 App 改动并要录屏证据、自动化点按时使用。
+description: 用命令行驱动 Windows 上的网易 MuMu 模拟器做开发、自动化与实机验收：自带 scripts/mumu.py 一键完成自检、连 adb、截图、读控件树、按文字点按、输入、等待、拉日志，或用 JSON 场景跑完整流程并产出录屏/截图/日志/result.md 证据包（录屏用 PrintWindow 只抓 MuMu 窗口：被其它窗口遮挡/后台最小化也能录，不置顶不抢焦点）；同时覆盖 MuMuManager 多开实例管理、装包、配置、root、hosts、桥接、抓包、脚本编辑器。当用户提到 MuMu、模拟器、给模拟器装包/截图/录屏、实机测试、验收、复现 bug、验证 App 改动并要录屏证据、自动化点按时使用。
 ---
 
 # mumu-emulator
@@ -38,7 +38,7 @@ python $py key back                      # back/home/enter/delete/tab/... 或数
 python $py swipe 700 1100 250 1100 --ms 300
 python $py launch com.xxx --activity .ui.MainActivity   # 多 LAUNCHER 的 debug 包必须显式 --activity
 python $py foreground
-python $py record C:\tmp\demo.mp4 --duration 10         # 默认 ffmpeg 抓 MuMu 窗口（可靠）
+python $py record C:\tmp\demo.mp4 --duration 10         # 只抓 MuMu 窗口（PrintWindow，被遮挡也能录，不抢焦点）
 python $py logs C:\tmp\logcat.txt --lines 2000 --filter "flutter|lingxi"
 python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出全套证据
 ```
@@ -57,11 +57,11 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 
 ### 场景 JSON 与 `run` 命令
 
-`run` 自动把 MuMu 窗口置顶后开始录屏（ffmpeg 抓窗口，结束后恢复窗口层级），按步骤执行；任一步失败会截 `99_failure.png` 并停止，返回码 2。产物目录：
+`run` 用 Windows `PrintWindow` 只抓 MuMu 渲染窗口（不置顶、不抢焦点，MuMu 被别的窗口盖住也能录；若 MuMu 最小化会临时无激活恢复，结束再最小化回去），按步骤执行；任一步失败会截 `99_failure.png` 并停止，返回码 2。产物目录：
 
 ```text
 <out>/
-├── video.mp4        # 整段流程录屏（Windows 侧 ffmpeg 抓 MuMu 窗口）
+├── video.mp4        # 整段流程录屏（截图式抓 MuMu 窗口 → ffmpeg 编 H.264；默认 10fps）
 ├── NN_<name>.png    # shot 步骤截图（设备侧真实像素）
 ├── 99_failure.png   # 仅失败时
 ├── logcat.txt       # 结束时的 logcat（--filter 可选）
@@ -107,13 +107,13 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 | `foreground` | `expect` | 校验前台包名 |
 | `logs` | `file`, `lines`, `filter`, `clear` | 中途抓一段日志 |
 
-注意：`run` 期间不要切走 MuMu 窗口或让其他窗口盖住它（录屏抓的是屏幕上的 MuMu 窗口区域）；`run` 会自动把它置顶。
+注意：MuMu 被其它窗口盖住或用户切去干别的都不影响录屏（只抓 MuMu 自己的窗口内容，不会录到遮挡窗口）；但**录制期间不要改变 MuMu 窗口大小/旋转屏幕/手动最小化/隐藏**，否则画面会冻结或分辨率变化。`run` 期间你可以在别的窗口正常工作。
 
 ## 录屏方案（实测结论）
 
 | 方案 | 命令 | 实测情况 |
 |---|---|---|
-| **MuMu 窗口抓屏（推荐/默认）** | `record out.mp4 --duration N` 或 `run` | ffmpeg gdigrab 抓 MuMu 窗口区域，H.264 MP4，15fps；脚本自动置顶/恢复窗口；**需要窗口未被最小化、未被遮挡**；不支持系统内部声音 |
+| **MuMu 窗口抓屏（PrintWindow，推荐/默认）** | `record out.mp4 --duration N [--fps 10]` 或 `run` | `PrintWindow(PW_RENDERFULLCONTENT)` 抓 MuMu 渲染窗口 → ffmpeg rawvideo → H.264 MP4，默认 10fps；**只录 MuMu 窗口：被其它窗口遮挡/不在最前/移出屏幕也能录，不置顶、不抢焦点**；MuMu 最小化时临时 `SW_SHOWNOACTIVATE` 恢复（用户前台窗口不变）并在结束后重新最小化；`hide_window` 隐藏状态抓不到；录制中改窗口大小/旋转会导致画面冻结；不支持系统内部声音 |
 | adb `screenrecord` | `record out.mp4 --method adb` | **MuMu 6.8.8.0 / Android 15 引擎实测只录到 1 帧**（`--verbose` 输出 `recorded 1 frames in N seconds`），不可用于验收；保留给其它引擎/真机 |
 
 录屏没有声音：本机 dshow 只有麦克风输入，无立体声混音；需要声音要另装虚拟声卡或手动配置。
@@ -138,10 +138,10 @@ python $py run scenario.json --out C:\proj\evidence\20261216-smoke   # 一次出
 7. **monkey 启动到错误页面**：debug 包存在多个 LAUNCHER Activity 时 `monkey -p pkg` 可能进调试页（如 LeakCanary）；`launch pkg --activity .ui.MainActivity` 显式指定。
 8. **冷启动白屏**：本轮实测 12580 debug 包 force-stop 后白屏约 15 秒才出首帧；`wait-text` 超时给足 30~35s。
 9. **白屏/切换瞬间 `uiautomator dump` 可能报 `null root node`**：等画面稳定后重试；`mumu.py ui/wait-text/tap-text` 内置重试。
-10. **录屏必须防遮挡**：gdigrab `desktop` 只抓屏幕合成后的可见内容；用 `-i hwnd=...` 抓 GPU 窗口会得到黑屏。`record` / `run` 已自动置顶，录制期间别切走。
+10. **录屏只抓 MuMu 窗口，不怕遮挡**：`PrintWindow(flag=2)` 直接取 MuMu 渲染窗口内容（实测被顶置纯色窗口盖住时仍录到正确页面，且不切换用户前台窗口）；不要退回 gdigrab `desktop`（会录到盖在上面的窗口）或 `-i hwnd=...`（GPU 窗口抓出黑屏）。限制：`hide_window` 后抓不到；录制中改窗口大小/旋转/手动最小化会让画面冻结。录制期间用户正常用其他窗口不受影响。
 11. **`adb screenrecord` 在 MuMu Android 15 引擎只出 1 帧**（见上）。
 12. **`adb root` 不需要打开 ROOT 开关**；能否写 `/system` 只看 `system_disk_readonly`；本镜像没有 `adb remount`；改 `setting` 必须重启实例。
-13. **`hide_window` 后 `screencap` / `uiautomator` 仍可用**；但窗口录屏需要窗口可见。
+13. **`hide_window` 后 `screencap` / `uiautomator` 仍可用**；但窗口录屏抓不到隐藏窗口（需先 `show_window`）；最小化状态 `record`/`run` 会自动无激活恢复并在结束后还原最小化。
 14. **`tool func -n screenshot` 不落 adb**，存到 `C:\Users\<用户>\Documents\MuMu共享文件夹\Screenshots\`。
 15. **冷启动约 220s、热重启 18~22s**（首次开机）；`launch` 后约 15s 出现 `adb_port`。
 

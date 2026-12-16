@@ -53,7 +53,7 @@
 
 - [ ] `result.md` 中结果 PASS、步数齐全、没有跳过
 - [ ] `video.mp4` 能被 ffprobe 解出、时长覆盖整段流程、帧数 ≈ 时长×15（`-count_frames`）
-- [ ] 从录屏中间抽 1~2 帧确认拍到的是目标 App（不是被别的窗口遮挡/黑屏）
+- [ ] 从录屏中间抽 1~2 帧确认拍到的是目标 App 当前页面（不是黑屏/冻结旧画面/别的 App）
 - [ ] 关键截图（`NN_*.png`）内容正确，不是白屏/旧图
 - [ ] 没有多余的临时文件留在设备或宿主目录
 
@@ -66,15 +66,16 @@ ffmpeg  -hide_banner -loglevel error -y -ss 8 -i evidence\video.mp4 -frames:v 1 
 
 ## 5. 录屏机制与排错
 
-`record` / `run` 的 `window` 方式（默认）：
+`record` / `run` 的 `window` 方式（默认，**只录制 MuMu 窗口，不抢焦点**）：
 
-- 找到 MuMu 实例主窗口 + 渲染窗口句柄，用 Win32 `ShowWindow` + `SetWindowPos(HWND_TOPMOST)` + `SetForegroundWindow` 把 MuMu 置顶，然后 ffmpeg `gdigrab -i desktop -offset_x ... -offset_y ... -video_size ...` 只抓该窗口区域；录完恢复非置顶。
-- 宽度/高度为奇数时 libx264 会报错，脚本用 `scale=trunc(iw/2)*2:trunc(ih/2)*2` 自动修正（如 747→746）。
-- 结果约为 15fps H.264 MP4（Windows 上实测 747×1328 → 746×1328），适合贴给用户直接播放；不支持系统内部音频。
-- **窗口必须未被最小化且不被其它顶置窗口遮挡**。脚本会先把 MuMu 置顶；录制期间不要手动切换窗口或锁屏/睡眠。
-- 如果你看到录屏画面是聊天框/编辑器/黑屏：说明抓到的不是 MuMu——确认 `MuMuManager control -v N show_window` 有效、窗口没有移出屏幕可见范围（多显示器负坐标区域要小心），然后重录。
-- 为什么不用 `-i hwnd=...`：实测只抓到窗口外框，GPU 渲染区域全黑；为什么不用 adb `screenrecord`：本机 MuMu Android 15 引擎实测任意时长只输出 1 帧。`--method adb` 仅在其他环境备用（时长超过 170s 会分段并用 ffmpeg concat）。
-- `record --duration N` 是阻塞命令，适合单独用或后台起（agent 后台 shell）；会多出 1~3s 启动/收尾开销，录制时长要覆盖操作。`run` 则在单进程内同步录完整个场景，时长刚好覆盖步骤，推荐验收用。
+- 机制：对 MuMu 的渲染窗口句柄调用 Win32 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，`GetDIBits` 取 BGRA 帧，按 fps 通过管道喂给 ffmpeg rawvideo 编 H.264 MP4；偶数化用 `scale=trunc(iw/2)*2:trunc(ih/2)*2`（如 747×1328 → 746×1328）。
+- **用户可以在别的窗口继续干活**：MuMu 被其它窗口遮挡、不在前台、甚至移出屏幕都不影响；录到的只有 MuMu 窗口内容，不会把覆盖在它上面的窗口录进去，也不会置顶/抢焦点。
+- **最小化也能录**：`IsIconic` 时用 `ShowWindow(SW_SHOWNOACTIVATE=4)` 恢复（不改变用户前台窗口），录制结束 `ShowWindow(SW_MINIMIZE=6)` 还原最小化。实测最小化状态下 `run` 场景 7/7 PASS、171 帧、结束后前台窗口不变且 MuMu 回到最小化。
+- 默认 10fps（`--fps` 可调；`run` 场景顶层 `fps` 字段可覆盖）。采集慢于节拍时会重复当前帧补齐时间，视频时长≈真实时长；抓取失败的帧会复用上一帧并计入 `failed_frames`。
+- 限制：`hide_window` 隐藏状态下抓不到（先 `show_window`）；录制中**不要改 MuMu 窗口大小/旋转屏幕/手动最小化**，会在该段冻结或分辨率不匹配；锁屏/睡眠同样会中断；不含系统内部音频。
+- 为什么不用 ffmpeg `gdigrab -i desktop`：抓的是屏幕合成结果，MuMu 被遮挡时录到的是盖在它上面的窗口；必须置顶并抢前台才能用。为什么不用 `-i hwnd=...`：只抓到窗口外框/标题栏，GPU 渲染区域全黑。为什么不用 adb `screenrecord`：本机 MuMu Android 15 引擎实测任意时长只输出 1 帧。`--method adb` 仅在其他环境备用（>170s 会分段并用 ffmpeg concat）。
+- 排查：如果视频黑屏/冻结——检查录制期间是否最小化/隐藏/缩放过窗口或被锁屏；如果是别的 App/桌面画面，说明用的不是当前 `window` 方式（旧版 gdigrab），更新脚本重录。`failed_frames` 相对总帧数很小属正常（转场瞬间抓取失败）。
+- `record --duration N` 是阻塞命令，启动/收尾约 1~3s；录制时长要覆盖操作。`run` 在单进程内同步录完整场景，时长刚好覆盖步骤，推荐验收用。
 
 ## 6. 证据与汇报模板
 

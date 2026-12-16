@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 
@@ -41,6 +42,26 @@ if os.name == "nt":
                                   ctypes.c_int, ctypes.c_int, ctypes.c_uint]
     _u32.SetForegroundWindow.argtypes = [_wt.HWND]
     _u32.GetWindowRect.argtypes = [_wt.HWND, ctypes.c_void_p]
+    _u32.GetClientRect.argtypes = [_wt.HWND, ctypes.c_void_p]
+    _u32.GetDC.argtypes = [_wt.HWND]
+    _u32.GetDC.restype = _wt.HDC
+    _u32.ReleaseDC.argtypes = [_wt.HWND, _wt.HDC]
+    _u32.PrintWindow.argtypes = [_wt.HWND, _wt.HDC, ctypes.c_uint]
+    _u32.IsIconic.argtypes = [_wt.HWND]
+    _u32.IsIconic.restype = _wt.BOOL
+    _u32.IsWindowVisible.argtypes = [_wt.HWND]
+    _u32.IsWindowVisible.restype = _wt.BOOL
+    _g32 = ctypes.windll.gdi32
+    _g32.CreateCompatibleDC.argtypes = [_wt.HDC]
+    _g32.CreateCompatibleDC.restype = _wt.HDC
+    _g32.CreateCompatibleBitmap.argtypes = [_wt.HDC, ctypes.c_int, ctypes.c_int]
+    _g32.CreateCompatibleBitmap.restype = _wt.HBITMAP
+    _g32.SelectObject.argtypes = [_wt.HDC, _wt.HGDIOBJ]
+    _g32.SelectObject.restype = _wt.HGDIOBJ
+    _g32.DeleteObject.argtypes = [_wt.HGDIOBJ]
+    _g32.DeleteDC.argtypes = [_wt.HDC]
+    _g32.GetDIBits.argtypes = [_wt.HDC, _wt.HBITMAP, ctypes.c_uint, ctypes.c_uint,
+                               ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
 KEYS = {
     "back": 4, "home": 3, "enter": 66, "delete": 67, "del": 67,
     "tab": 61, "menu": 82, "power": 26, "volume_up": 24,
@@ -654,89 +675,105 @@ def record_adb(dev, out, duration, bitrate):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def _bring_to_front(instance):
-    """Show + topmost + foreground MuMu window so gdigrab desktop sees it."""
-    if os.name != "nt":
-        return None
-    info = instance_info(instance)
-    hwnd_s = info.get("main_wnd")
-    if not hwnd_s:
-        return None
-    hwnd = int(hwnd_s, 16)
-    u = ctypes.windll.user32
-    u.ShowWindow(hwnd, 9)          # SW_RESTORE
-    u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)  # TOPMOST, NOSIZE|NOMOVE|SHOWWINDOW
-    u.SetForegroundWindow(hwnd)
-    time.sleep(0.5)
-    return hwnd
+class PrintWindowCapture:
+    """Capture MuMu's render window with PrintWindow(PW_RENDERFULLCONTENT).
 
+    Works even when MuMu is covered by other windows / sits off-screen; it
+    does NOT need foreground or topmost (so the user can keep working).
+    If MuMu is minimized, it is restored with SW_SHOWNOACTIVATE (foreground
+    window unchanged) and re-minimized on close.
+    """
 
-def _restore_zorder(hwnd):
-    if os.name == "nt" and hwnd:
-        try:
-            ctypes.windll.user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002)  # NOTOPMOST
-        except Exception:
-            pass
+    class _BIH(ctypes.Structure):
+        _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32)]
 
-
-def _window_rect(instance):
-    """Return MuMu render window rect; auto show_window if minimized."""
-    class RECT(ctypes.Structure):
-        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
-                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
-    ctypes.windll.user32.SetProcessDPIAware()
-
-    def get_rect():
+    def __init__(self, instance):
+        if os.name != "nt":
+            raise RuntimeError("window capture is Windows-only")
+        u, g = ctypes.windll.user32, ctypes.windll.gdi32
+        u.SetProcessDPIAware()
         info = instance_info(instance)
-        hwnd_s = info.get("render_wnd") or info.get("main_wnd")
-        if not hwnd_s:
+        main_s = info.get("main_wnd")
+        ren_s = info.get("render_wnd") or main_s
+        if not main_s or not ren_s:
             raise RuntimeError("instance info has no window handle")
-        r = RECT()
-        if not ctypes.windll.user32.GetWindowRect(int(hwnd_s, 16), ctypes.byref(r)):
-            raise RuntimeError("GetWindowRect failed for hwnd %s" % hwnd_s)
-        return r
+        self.main = int(main_s, 16)
+        self.hwnd = int(ren_s, 16)
+        self.remin = False
+        if u.IsIconic(self.main):
+            u.ShowWindow(self.main, 4)      # SW_SHOWNOACTIVATE: no focus steal
+            self.remin = True
+            time.sleep(0.6)
+        if not u.IsWindowVisible(self.hwnd):
+            u.ShowWindow(self.main, 4)
+            time.sleep(0.4)
+        if u.IsIconic(self.main) or not u.IsWindowVisible(self.hwnd):
+            self._reminimize()
+            raise RuntimeError(
+                "MuMu window is minimized/hidden and cannot be captured; "
+                "show it once (MuMuManager control -v N show_window)")
+        rc = _wt.RECT()
+        u.GetClientRect(self.hwnd, ctypes.byref(rc))
+        self.w, self.h = rc.right, rc.bottom
+        if self.w <= 0 or self.h <= 0:
+            self._reminimize()
+            raise RuntimeError("bad render window size %dx%d" % (self.w, self.h))
+        self.hdc = u.GetDC(self.hwnd)
+        self.mdc = g.CreateCompatibleDC(self.hdc)
+        self.bmp = g.CreateCompatibleBitmap(self.hdc, self.w, self.h)
+        self.old = g.SelectObject(self.mdc, self.bmp)
+        self.buf = ctypes.create_string_buffer(self.w * self.h * 4)
+        self.bi = self._BIH()
+        self.bi.biSize = ctypes.sizeof(self._BIH)
+        self.bi.biWidth = self.w
+        self.bi.biHeight = -self.h         # top-down
+        self.bi.biPlanes = 1
+        self.bi.biBitCount = 32
+        self.bi.biCompression = 0          # BI_RGB
+        self.fail = 0
 
-    r = get_rect()
-    # Minimized MuMu windows sit at (-32000, -32000); gdigrab can't see them.
-    if r.left <= -30000 or r.top <= -30000 or r.right <= r.left:
-        mgr("control", "-v", str(instance), "show_window")
-        time.sleep(1.5)
-        r = get_rect()
-    w, h = r.right - r.left, r.bottom - r.top
-    if w <= 0 or h <= 0 or r.left <= -30000 or r.top <= -30000:
-        raise RuntimeError("window not capturable (rect %s); call `MuMuManager control -v %s show_window` first"
-                           % ((r.left, r.top, w, h), instance))
-    return r, w, h
+    def grab(self):
+        u, g = ctypes.windll.user32, ctypes.windll.gdi32
+        if not u.PrintWindow(self.hwnd, self.mdc, 2):   # PW_RENDERFULLCONTENT
+            self.fail += 1
+            return False
+        g.GetDIBits(self.mdc, self.bmp, 0, self.h, self.buf, ctypes.byref(self.bi), 0)
+        return True
+
+    def _reminimize(self):
+        if self.remin:
+            self.remin = False
+            try:
+                ctypes.windll.user32.ShowWindow(self.main, 6)  # SW_MINIMIZE
+            except Exception:
+                pass
+
+    def close(self):
+        if getattr(self, "mdc", None):
+            try:
+                u, g = ctypes.windll.user32, ctypes.windll.gdi32
+                g.SelectObject(self.mdc, self.old)
+                g.DeleteObject(self.bmp)
+                g.DeleteDC(self.mdc)
+                u.ReleaseDC(self.hwnd, self.hdc)
+            except Exception:
+                pass
+            self.mdc = None
+        self._reminimize()
 
 
-def _window_ffmpeg_cmd(ff, r, w, h, out, fps, duration=None):
-    cmd = [ff, "-hide_banner", "-loglevel", "error", "-y",
-           "-f", "gdigrab", "-framerate", str(fps), "-draw_mouse", "1",
-           "-offset_x", str(r.left), "-offset_y", str(r.top),
-           "-video_size", "%dx%d" % (w, h)]
-    if duration is not None:
-        cmd += ["-t", str(duration)]
-    cmd += ["-i", "desktop",
-            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+def _raw_ffmpeg_cmd(ff, w, h, fps, out):
+    return [ff, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "bgra",
+            "-video_size", "%dx%d" % (w, h), "-framerate", str(fps), "-i", "-",
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", out]
-    return cmd
-
-
-def record_window(instance, out, duration, fps):
-    ff = find_ffmpeg()
-    if not ff:
-        raise RuntimeError("ffmpeg not found (needed for --method window)")
-    front = _bring_to_front(instance)
-    try:
-        r, w, h = _window_rect(instance)
-        cmd = _window_ffmpeg_cmd(ff, r, w, h, out, fps, duration)
-        rc, o, e = run(cmd, timeout=duration + 90)
-        if rc != 0 or not os.path.isfile(out):
-            raise RuntimeError("ffmpeg window capture failed: %s" % (e or o).strip()[:250])
-        return w, h
-    finally:
-        _restore_zorder(front)
 
 
 def cmd_record(args):
@@ -748,7 +785,7 @@ def cmd_record(args):
     method = args.method
     if method == "auto":
         # MuMu 6.8.8.0 / Android 15 引擎实测 adb screenrecord 只出 1 帧，
-        # PC 侧 ffmpeg 抓窗口才是可靠方式；没有 ffmpeg 时才退回 adb。
+        # 走 PrintWindow 只抓 MuMu 窗口（被遮挡也能录）；没有 ffmpeg 时才退回 adb。
         method = "window" if find_ffmpeg() else "adb"
     try:
         if method == "adb":
@@ -756,8 +793,16 @@ def cmd_record(args):
             record_adb(dev, out, args.duration, args.bitrate)
             meta = {"method": "adb", "size": os.path.getsize(out)}
         else:
-            w, h = record_window(args.instance, out, args.duration, args.fps)
-            meta = {"method": "window", "width": w, "height": h, "size": os.path.getsize(out)}
+            rec = WindowRecorder(args.instance, out, fps=args.fps)
+            if rec.thread is None and rec.proc is None:
+                die(rec.err or "window capture failed to start")
+            time.sleep(args.duration)
+            ok = rec.stop()
+            if not ok:
+                die("window capture failed: %s" % (rec.err or "unknown"))
+            meta = {"method": "window", "width": rec.w, "height": rec.h,
+                    "size": os.path.getsize(out), "fps": rec.fps,
+                    "frames": rec.frames, "failed_frames": rec.failed_frames}
     except Exception as e:
         die(str(e))
     meta.update({"ok": True, "path": out, "duration": round(time.time() - t0, 2)})
@@ -938,61 +983,120 @@ def dump_logs(dev, path, lines=2000, regex=None, clear=False):
 # --------------------------------------------------------------------------
 
 class WindowRecorder:
-    def __init__(self, instance, out, fps=15):
+    """Record only MuMu's render window in a background thread.
+
+    PrintWindow frames (BGRA) are piped to ffmpeg rawvideo stdin at a fixed
+    fps; late captures duplicate the current frame so video duration stays
+    real-time. Works while MuMu is covered by other windows (no topmost, no
+    focus steal).
+    """
+
+    def __init__(self, instance, out, fps=10):
         self.proc = None
+        self.cap = None
+        self.thread = None
         self.err = ""
         self.out = out
-        self.front = None
+        self.fps = max(1, int(fps))
+        self.frames = 0
+        self.failed_frames = 0
+        self.w = self.h = 0
+        self._t0 = time.perf_counter()
+        self.stop_ev = threading.Event()
         ff = find_ffmpeg()
         if not ff:
             self.err = "ffmpeg not found"
             return
         try:
-            self.front = _bring_to_front(instance)
-            r, w, h = _window_rect(instance)
+            self.cap = PrintWindowCapture(instance)
+            self.w, self.h = self.cap.w, self.cap.h
+            cmd = _raw_ffmpeg_cmd(ff, self.w, self.h, self.fps, out)
+            self.proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
         except Exception as e:
             self.err = str(e)
-            _restore_zorder(self.front)
-            self.front = None
+            self._close_cap()
             return
-        cmd = _window_ffmpeg_cmd(ff, r, w, h, out, fps)
-        self.proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
-        time.sleep(1.0)
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+        time.sleep(0.25)
         if self.proc.poll() is not None:
-            self.err = (self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else "").strip()[:300]
-            self.proc = None
-            _restore_zorder(self.front)
-            self.front = None
+            self.thread.join(timeout=3)
+            self.thread = None
+            self._finish_proc()
+            self._close_cap()
 
-    def stop(self):
+    def _loop(self):
+        cap = self.cap
+        proc = self.proc
+        t0 = time.perf_counter()
+        emitted = 0
+        while not self.stop_ev.is_set():
+            if not cap.grab():
+                self.failed_frames += 1
+            data = cap.buf.raw
+            now = time.perf_counter()
+            # keep output duration == wall-clock: if capture lagged, repeat
+            # the current frame; cap duplicates at 8 to avoid huge bursts.
+            due = int((now - t0) * self.fps) + 1
+            n = max(1, min(due - emitted, 8))
+            try:
+                for _ in range(n):
+                    proc.stdin.write(data)
+                    emitted += 1
+                    self.frames = emitted
+            except Exception as e:
+                self.err = ("ffmpeg stdin closed: %s" % e)[:200]
+                break
+            delay = (t0 + emitted / float(self.fps)) - time.perf_counter()
+            if delay > 0:
+                self.stop_ev.wait(delay)
+
+    def _finish_proc(self):
         if not self.proc:
             return False
         p = self.proc
         self.proc = None
         try:
-            if p.poll() is None:
-                try:
-                    p.stdin.write(b"q\n")
-                    p.stdin.flush()
-                except Exception:
-                    pass
-                p.wait(timeout=20)
+            p.stdin.close()
+        except Exception:
+            pass
+        try:
+            rc = p.wait(timeout=30)
         except Exception:
             try:
                 p.kill()
             except Exception:
                 pass
+            rc = -9
         try:
             err = p.stderr.read().decode("utf-8", "replace").strip() if p.stderr else ""
-            if err:
-                self.err = err[:300]
         except Exception:
-            pass
-        _restore_zorder(self.front)
-        self.front = None
-        return p.returncode == 0 and os.path.isfile(self.out) and os.path.getsize(self.out) > 0
+            err = ""
+        if err:
+            self.err = (self.err + " " + err).strip()[:300]
+        return (rc == 0 and os.path.isfile(self.out)
+                and os.path.getsize(self.out) > 0)
+
+    def _close_cap(self):
+        if self.cap:
+            try:
+                self.cap.close()
+            except Exception:
+                pass
+            self.cap = None
+
+    def stop(self):
+        if self.thread:
+            self.stop_ev.set()
+            self.thread.join(timeout=20)
+            self.thread = None
+        ok = False
+        if self.proc:
+            ok = self._finish_proc()
+        self._close_cap()
+        return ok
 
 
 def cmd_run(args):
@@ -1115,8 +1219,9 @@ def cmd_run(args):
         md.append("- 目标 App：`%s`%s" % (
             sc["package"], (" / `%s`" % sc["activity"]) if sc.get("activity") else ""))
     md.append("- 结果：**%s**（%d/%d 步通过）" % ("PASS" if ok else "FAIL", passed, len(steps)))
-    md.append("- 录屏：%s" % ("`video.mp4`（%d 字节）" % os.path.getsize(video_path) if video_ok else
-                              "未录制（%s）" % ((rec.err if rec else "record=false") or "unknown")))
+    md.append("- 录屏：%s" % (("`video.mp4`（%d 字节，%d 帧 @%dfps）" % (
+        os.path.getsize(video_path), rec.frames, rec.fps)) if video_ok else
+        "未录制（%s）" % ((rec.err if rec else "record=false") or "unknown")))
     md.append("- 日志：`logcat.txt`%s" % (("（%d 行）" % log_info["lines"]) if log_info and "lines" in log_info else ""))
     md.append("")
     md.append("| # | 动作 | 结果 | 耗时(s) | 详情 / 产物 |")
@@ -1149,7 +1254,9 @@ def cmd_run(args):
         "ok": ok, "name": name, "out_dir": out, "passed": passed,
         "total": len(steps), "failed_step": failed,
         "video": {"ok": video_ok, "path": video_path if video_ok else None,
-                  "error": (rec.err if rec and not video_ok else None)},
+                  "error": (rec.err if rec and not video_ok else None),
+                  "frames": rec.frames if rec else None, "fps": rec.fps if rec else None,
+                  "failed_frames": rec.failed_frames if rec else None},
         "logcat": log_info, "result_md": md_path,
         "elapsed": round(time.time() - t_all, 2), "steps": results,
     }, 0 if ok else 2)
@@ -1221,12 +1328,12 @@ def build_parser():
     sp.add_argument("--settle", type=float, default=1.5)
     sp.add_argument("--interval", type=float, default=0.5)
 
-    sp = add("record", cmd_record, "record mp4 (adb screenrecord 或 ffmpeg 窗口)")
+    sp = add("record", cmd_record, "record only the MuMu window to mp4 (PrintWindow capture; no focus steal)")
     sp.add_argument("out")
     sp.add_argument("--duration", type=float, default=10)
     sp.add_argument("--method", choices=["auto", "adb", "window"], default="auto")
     sp.add_argument("--bitrate", type=int, default=6000000)
-    sp.add_argument("--fps", type=int, default=15)
+    sp.add_argument("--fps", type=int, default=10)
 
     sp = add("logs", cmd_logs, "dump logcat to file (optional regex filter)")
     sp.add_argument("out")
@@ -1238,7 +1345,7 @@ def build_parser():
     sp.add_argument("scenario")
     sp.add_argument("--out", default=None, help="output dir (default evidence/<timestamp>-<name> under cwd)")
     sp.add_argument("--no-record", action="store_true", help="skip video recording")
-    sp.add_argument("--fps", type=int, default=15)
+    sp.add_argument("--fps", type=int, default=10)
     return p
 
 

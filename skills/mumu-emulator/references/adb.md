@@ -196,7 +196,7 @@ Android 多用户实现，包名相同，靠 `--user` 区分：主用户 `0`，�
 
 ## 六、截图 / 录屏
 
-日常直接用 `mumu.py shot` / `mumu.py record` / `mumu.py run`（内部处理输出路径、尺寸、置顶和证据目录）。原始 adb 命令：
+日常直接用 `mumu.py shot` / `mumu.py record` / `mumu.py run`（内部处理输出路径、窗口抓取和证据目录）。原始 adb 命令：
 
 ```powershell
 & $adb -s $dev shell screencap -p /sdcard/shot.png
@@ -206,7 +206,7 @@ Android 多用户实现，包名相同，靠 `--user` 区分：主用户 `0`，�
 & $adb -s $dev pull /sdcard/v.mp4 D:\tmp\v.mp4
 ```
 
-**录屏实测（MuMu 6.8.8.0 / Android 15 引擎，2026-12-16）**：`adb shell screenrecord` 无论 3s 还是 5s，`--verbose` 都只输出 `recorded 1 frames`，落盘 MP4 只有 1 帧（`ffprobe -count_frames` 为 1，时长 0），**不能用于验收**。可靠方式是 PC 侧 ffmpeg 抓 MuMu 窗口（`mumu.py record` 默认，见 `references/app-verification.md`）。
+**录屏实测（MuMu 6.8.8.0 / Android 15 引擎，2026-12-16）**：`adb shell screenrecord` 无论 3s 还是 5s，`--verbose` 都只输出 `recorded 1 frames`，落盘 MP4 只有 1 帧（`ffprobe -count_frames` 为 1，时长 0），**不能用于验收**。可靠方式是 PC 侧 `mumu.py record` / `run`：PrintWindow 只抓 MuMu 渲染窗口（被其它窗口遮挡或最小化也能录、不抢焦点），见 `references/app-verification.md`。
 
 **PowerShell 注意**：`adb exec-out screencap -p > x.png` 在 PS 5.1 里会被写成 UTF-16 而损坏 PNG。要一步到位就用 `cmd /c "adb -s <dev> exec-out screencap -p > D:\tmp\shot.png"`，否则走「先落盘再 pull」。
 

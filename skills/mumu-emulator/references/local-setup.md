@@ -211,18 +211,24 @@ $ mgr adb -v 0 -c go_home                                  → 前台回到 app.
 | `launch` / `launch --activity` | monkey 正常；**坑**：该 debug 包含 LeakCanary 的 LAUNCHER Activity，`monkey -p com.aspire.jiutian` 可能进 `leakcanary.internal.activity.LeakLauncherActivity`，用 `--activity .ui.main.MainActivity`（`am start -n`）才稳定 |
 | `wait-text` / `wait-stable` | 正常；切页后 `wait-text` 3~6s 命中；`wait-stable` 连续截图 MD5 判稳 |
 | `logs` | `logcat -d -t N` 落盘，regex 过滤；本次过滤词 `flutter\|lingxi\|FATAL` 命中 0 行（正常） |
-| `record --method window`（默认 auto） | **可用**：ffmpeg gdigrab 抓 MuMu 渲染窗口；实测 747×1328 自动修正为 746×1328、15fps、h264、时长准确 |
+| `record --method window`（默认 auto） | **可用**：PrintWindow 抓 MuMu 渲染窗口 → ffmpeg rawvideo；实测 747×1328 自动修正为 746×1328、默认 10fps、h264、时长与真实耗时一致；不置顶不抢焦点 |
 | `record --method adb` | **不可用**：screenrecord 只有 1 帧（见上），仅保留给其它引擎；>170s 会分段 |
-| `run scenario.json --out DIR` | 10 步场景 PASS（launch→wait-text→wait-stable→shot→tap-text→wait-text→shot→back→wait-text→shot）：`video.mp4` 393 帧 / 26.2s / 1.3 MB、4 张 PNG、`logcat.txt`、`result.md`；抽帧 16s 确认录到调试工具页 |
+| `run scenario.json --out DIR` | 10 步场景 PASS（launch→wait-text→wait-stable→shot→tap-text→wait-text→shot→back→wait-text→shot）：`video.mp4` 283 帧 / 28.3s、PNG、`logcat.txt`、`result.md`；**被置顶纯色窗口完全盖住 MuMu 时录制**，抽 1~27s 帧无覆盖色、18s 帧为调试工具页 |
 
-### 3. 录屏（ffmpeg 抓 MuMu 窗口）踩坑记录
+### 3. 录屏：PrintWindow 只抓 MuMu 窗口（2026-12-16 追测，取代 gdigrab 置顶方案）
 
-- **必须置顶/前台**：`gdigrab -i desktop -offset_x/-offset_y/-video_size` 抓的是桌面合成结果；MuMu 被别的窗口盖住时录到的是盖在上面的窗口。首次未置顶的测试就录到了编辑器。`record`/`run` 现在用 Win32 `ShowWindow(SW_RESTORE)` + `SetWindowPos(HWND_TOPMOST)` + `SetForegroundWindow`（主窗口 hwnd 来自 `info` 的 `main_wnd`），抓 `render_wnd` 的矩形，结束恢复 `HWND_NOTOPMOST`。置顶后复测 26s 场景，抽帧确认始终是 12580 页面。
-- **不能用 `-i hwnd=0x...`**：实测只抓到 MuMu 外框标题栏，GPU 渲染区域全黑（GDI 拿不到硬件加速表面）。
-- **最小化窗口**：主窗口矩形在 (-32000,-32000) 时不可抓；`_window_rect` 会先 `MuMuManager control -v N show_window`。
-- **奇数宽高**：libx264 报 `width not divisible by 2 (747x1328)`；加 `-vf scale=trunc(iw/2)*2:trunc(ih/2)*2`。
-- **音频**：dshow 仅有 `麦克风 (Realtek(R) Audio)` 输入，无立体声混音，窗口录屏默认无声音。
-- **ffmpeg 交互停止**：`Popen(stdin=PIPE)` 启动后写 `q\n` 可优雅收尾 MP4（`run` 用此方式让录屏时长刚好覆盖场景步骤）。
+- **最终方案**：对 `info` 里的 `render_wnd` 调 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)`，`GetDIBits` 取 BGRA 帧，经 stdin 管道喂 `ffmpeg -f rawvideo -pix_fmt bgra` 编 H.264；后台线程按 fps 取帧，落后时重复当前帧补齐时长，结束关闭 stdin 收尾。**不置顶、不抢焦点**，用户可在其它窗口继续工作。
+- **被遮挡实测**：起一个 `topmost` 品红 Tk 窗口完全盖住 MuMu 后 `run` 同一 10 步场景 → 10/10 PASS，`video.mp4` 283 帧 / 28.3s；抽 1/5/10/14/16/18/22/27s 帧，品红采样像素全为 0，18s 帧确认为调试工具页。遮挡下 `PrintWindow` 每帧照常更新（tap 后抓到调试页、back 后抓回首页）。
+- **最小化实测**：`ShowWindow(main, SW_MINIMIZE=6)` 后：
+  - `record --duration 3` → 33 帧 / 3.3s、`failed_frames=0`，结束后 `IsIconic(main)=True` 且前台窗口句柄不变；
+  - `run` 精简场景 7/7 PASS、171 帧 / 17.1s；脚本用 `SW_SHOWNOACTIVATE=4` 临时恢复（实测前台窗口不变），结束 `SW_MINIMIZE=6` 还原最小化。
+- **为什么不用旧方案**：
+  - `gdigrab -i desktop` 抓的是桌面合成画面，MuMu 被遮挡时会录到盖在上面的窗口，必须置顶+抢前台（用户没法干别的）。
+  - `gdigrab -i hwnd=...` 只抓到窗口外框标题栏，GPU 渲染区全黑；窗口可见时 `PrintWindow(flag=2)` 正常，flag=0 渲染区全黑。
+  - 窗口最小化时直接 `PrintWindow` 返回 0 / 全黑，必须先无激活恢复。
+  - `hide_window` 后窗口隐藏、`PrintWindow` 抓不到（0 像素），`show_window` 可恢复。
+- **限制**：录制中改窗口大小/旋转/手动最小化/锁屏会让画面冻结或尺寸不匹配；`hide_window` 状态报错；不含系统音频（dshow 仅有 `麦克风 (Realtek(R) Audio)`，无立体声混音）。
+- **性能/尺寸**：实测 746×1328 @10fps H.264 约 0.5~0.75 MB / 30s；奇数宽高用 `scale=trunc(iw/2)*2:trunc(ih/2)*2` 修正；64 位下 GDI/Win32 句柄已设置 ctypes `argtypes/restype`，避免句柄截断。
 
 ### 4. App 行为观察（通用）
 
