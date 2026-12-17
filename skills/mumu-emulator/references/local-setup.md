@@ -239,3 +239,11 @@ $ mgr adb -v 0 -c go_home                                  → 前台回到 app.
 - `force-stop` 后冷启动 12580 debug 包：白屏约 15 秒才出首帧（`wait-stable`/`wait-text` 超时给 30~35s）；`uiautomator dump` 在白屏期间报 `null root node`，恢复后正常。
 - App 内 `key back` 行为依赖页面：首页可能关抽屉/退出，调试页返回首页；每步后要用 `foreground` / `wait-text` 验证落在哪，不能假设。
 - `record`/`run` 的 `launch` 用 `am start -n` 显式 Activity 时，若进程被系统杀掉会重新冷启动（白屏十几秒）；进程还在时只是把任务切回前台（约 1s）。
+
+## 七、多实例车道与容量（2026-12-17）
+
+- 多开：`MuMuManager create -v 1 -ver 15 -m` 新建 mini 盘实例 1（初始 0.094 GB；启动一次后约 0.26 GB）；实例 1 adb 端口 16416（16384+32），`mumu.py -v 1 doctor` 正常，初始 1920×1080 横屏。
+- 两实例并发录屏：`mumu.py -v 0 record` 与 `-v 1 record` 同时各 3s 均成功（98 帧、`failed_frames=0`），互不干扰。
+- 资源上限：本机 15.6 GB 内存、i7-13700H、RTX 4060 Laptop。两实例同时运行时可用物理内存仅 0.3~0.5 GB；单实例工作集约 0.9~1.5 GB、私有提交约 4.5 GB（默认 `performance_mem.custom=4`、4 核）。实例 1 首次 launch 在可用内存 0.3 GB 时 150s 未起来，缓解后约 40s 起来。**2 条车道是上限，不要开第 3 个**。
+- 磁盘：实例 0 `data.vdi` 121.82 GB（非稀疏，按实际磁盘占用实测）；**不要 clone 实例 0**，新车道用 `create -v N -ver 15 -m`。
+- 已知未实测：`scripts/mumu.py` 的 `lease` 车道租约/排队逻辑（status/acquire/renew/release、`run`/`record` 自动占道、FIFO、心跳、退出码 3、`-v` 必填）在加入当日因其他 agent 正在使用模拟器，**未在本机运行验证**；首次使用先 `lease status` 观察状态目录，再小步验证。

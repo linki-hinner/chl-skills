@@ -8,10 +8,18 @@ Wraps MuMuManager.exe + adb so an agent can do the perceive -> act -> assert
 All subcommands print one JSON object on stdout (unless --json is replaced by
 plain text for `ui`). Non-zero exit on failure.
 
+Multi-agent use: every instance-touching command requires an explicit lane
+(`-v N` or env MUMU_INSTANCE) and an owner (`--owner`, env MUMU_AGENT /
+OPENCODE_SESSION_ID). Single-step commands require holding that lane's lease
+(`lease acquire`); `run` / `record` auto-acquire it for their lifetime (or
+reuse the caller's lease) and release it in finally. `lease status` shows who
+holds which lane and the FIFO queue. Lease/ownership failures exit with code 3.
+
 Run `python mumu.py -h` or `python mumu.py <cmd> -h` for usage.
 """
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -19,12 +27,14 @@ import math
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 for _s in (sys.stdout, sys.stderr):
@@ -469,17 +479,817 @@ def connect_ctx(args):
     return dev, info
 
 
+# --------------------------------------------------------------------------
+# Multi-agent lanes: one MuMu instance per lane, exclusive lease + FIFO queue
+# --------------------------------------------------------------------------
+# Shared state lives in MUMU_LANE_DIR (default F:\agent-workbench\Workbench\
+# mumu-lanes). Every agent on this machine sees the same files:
+#   config.json  {"lanes": [0, 1], "default_ttl": 900}
+#   state.json   live leases + waiting queue + last released holder
+#   state.lock   1-byte OS file lock serialising state.json read-modify-write
+# Exclusive lease is per instance. Single-step commands may only run while
+# the lane is leased by the caller (lease acquire ...). `run` / `record` may
+# auto-acquire the lane for their whole lifetime (or reuse the caller's own
+# lease), release in finally, and queue with --wait when the lane is busy.
+
+DEFAULT_LANES = [0, 1]
+DEFAULT_LEASE_TTL = 900.0     # interactive session lease (renew / heartbeat)
+AUTO_LEASE_TTL = 120.0        # run/record auto lease; crash frees within <=120s
+WAIT_POLL = 1.5               # seconds between queue polls
+WAITER_STALE = 15.0           # queued ticket with older last_seen is dropped
+LOCK_TIMEOUT = 30.0
+DEFAULT_LANE_DIR = r"F:\agent-workbench\Workbench\mumu-lanes"
+
+
+class LeaseError(RuntimeError):
+    def __init__(self, msg, extra=None, code=3, lost=False):
+        RuntimeError.__init__(self, msg)
+        self.extra = extra or {}
+        self.code = code
+        self.lost = lost
+
+
+def lane_dir():
+    env = os.environ.get("MUMU_LANE_DIR")
+    if env and env.strip():
+        return os.path.abspath(env.strip())
+    if os.path.isdir(os.path.dirname(DEFAULT_LANE_DIR)):
+        return DEFAULT_LANE_DIR
+    return os.path.join(os.path.expanduser("~"), ".mumu-lanes")
+
+
+def _config_path():
+    return os.path.join(lane_dir(), "config.json")
+
+
+def _state_path():
+    return os.path.join(lane_dir(), "state.json")
+
+
+def _lock_path():
+    return os.path.join(lane_dir(), "state.lock")
+
+
+def _default_config():
+    return {"lanes": list(DEFAULT_LANES), "default_ttl": DEFAULT_LEASE_TTL}
+
+
+def _read_json_file(path):
+    with open(path, encoding="utf-8-sig") as f:
+        return json.load(f)
+
+
+def _write_json_atomic(path, obj):
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    # On Windows os.replace can hit a transient PermissionError when another
+    # process/tool is reading the target; retry briefly.
+    last = None
+    for _ in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as e:
+            last = e
+            time.sleep(0.05)
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    raise last
+
+
+def read_lane_config():
+    cfg = _default_config()
+    p = _config_path()
+    if os.path.isfile(p):
+        try:
+            raw = _read_json_file(p)
+        except Exception as e:
+            raise LeaseError("lane 配置损坏 %s: %s（修正或删除后重试）" % (p, e))
+        if not isinstance(raw, dict):
+            raise LeaseError("lane 配置 %s 必须是 JSON 对象" % p)
+        if "lanes" in raw:
+            cfg["lanes"] = raw["lanes"]
+        if "default_ttl" in raw:
+            cfg["default_ttl"] = raw["default_ttl"]
+    env_lanes = os.environ.get("MUMU_LANES")
+    if env_lanes and env_lanes.strip():
+        cfg["lanes"] = env_lanes
+    lanes = cfg["lanes"]
+    if isinstance(lanes, str):
+        lanes = [x.strip() for x in lanes.split(",") if x.strip()]
+    if not isinstance(lanes, list) or not lanes:
+        raise LeaseError("lane 配置 lanes 必须是非空的实例号数组，如 [0, 1]")
+    out = []
+    for x in lanes:
+        try:
+            v = int(x)
+        except Exception:
+            raise LeaseError("lane 配置 lanes 含非整数项: %r" % (x,))
+        if v < 0 or v in out:
+            raise LeaseError("lane 配置 lanes 含无效或重复实例号: %r" % (lanes,))
+        out.append(v)
+    cfg["lanes"] = out
+    try:
+        ttl = float(cfg["default_ttl"])
+    except Exception:
+        raise LeaseError("lane 配置 default_ttl 必须是秒数")
+    if ttl <= 0:
+        raise LeaseError("lane 配置 default_ttl 必须 > 0")
+    cfg["default_ttl"] = ttl
+    return cfg
+
+
+def _default_state():
+    return {"version": 1, "lanes": {}, "queues": {}, "last": {}}
+
+
+def _read_state():
+    p = _state_path()
+    if not os.path.isfile(p):
+        return _default_state()
+    try:
+        raw = _read_json_file(p)
+    except Exception as e:
+        raise LeaseError("lane 状态文件损坏 %s: %s（确认无人占用后可删除该文件重建）" % (p, e), code=1)
+    if not isinstance(raw, dict):
+        raise LeaseError("lane 状态文件 %s 不是 JSON 对象" % p, code=1)
+    st = _default_state()
+    if isinstance(raw.get("lanes"), dict):
+        st["lanes"] = raw["lanes"]
+    if isinstance(raw.get("queues"), dict):
+        st["queues"] = raw["queues"]
+    if isinstance(raw.get("last"), dict):
+        st["last"] = raw["last"]
+    return st
+
+
+def _write_state(st):
+    _write_json_atomic(_state_path(), st)
+
+
+@contextlib.contextmanager
+def _state_mutex(timeout=LOCK_TIMEOUT):
+    os.makedirs(lane_dir(), exist_ok=True)
+    f = open(_lock_path(), "a+b")
+    locked = False
+    deadline = time.time() + timeout
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"\x00")
+                f.flush()
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        raise LeaseError("lane 状态锁等待超时（%ss）: %s" % (timeout, _lock_path()))
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        raise LeaseError("lane 状态锁等待超时（%ss）: %s" % (timeout, _lock_path()))
+                    time.sleep(0.05)
+        yield
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
+def _ensure_config_file():
+    p = _config_path()
+    if not os.path.isfile(p):
+        _write_json_atomic(p, _default_config())
+
+
+def _float(v, default=0.0):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _fmt_ts(ts):
+    if not ts:
+        return None
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except Exception:
+        return None
+
+
+def _lease_public(rec, now):
+    expires = _float(rec.get("expires_at"))
+    acquired = _float(rec.get("acquired_at"))
+    return {
+        "owner": rec.get("owner") or "",
+        "purpose": rec.get("purpose") or "",
+        "pid": rec.get("pid"),
+        "host": rec.get("host") or "",
+        "auto": bool(rec.get("auto")),
+        "acquired_at": acquired,
+        "acquired_local": _fmt_ts(acquired),
+        "renewed_at": _float(rec.get("renewed_at")),
+        "expires_at": expires,
+        "expires_local": _fmt_ts(expires),
+        "ttl": _float(rec.get("ttl")),
+        "elapsed_s": round(max(0.0, now - acquired), 1),
+        "remaining_s": round(max(0.0, expires - now), 1),
+    }
+
+
+def _queue_public(q, now):
+    out = []
+    for i, t in enumerate(q):
+        if not isinstance(t, dict):
+            continue
+        enq = _float(t.get("enqueued_at"))
+        out.append({
+            "position": i + 1,
+            "owner": t.get("owner") or "",
+            "purpose": t.get("purpose") or "",
+            "pid": t.get("pid"),
+            "host": t.get("host") or "",
+            "enqueued_at": enq,
+            "enqueued_local": _fmt_ts(enq),
+            "waiting_s": round(max(0.0, now - enq), 1),
+        })
+    return out
+
+
+def _last_public(last):
+    if not isinstance(last, dict) or not last:
+        return None
+    return {
+        "owner": last.get("owner") or "",
+        "purpose": last.get("purpose") or "",
+        "released_at": _float(last.get("released_at")),
+        "released_local": _fmt_ts(last.get("released_at")),
+        "reason": last.get("reason") or "",
+        "released_by": last.get("released_by") or "",
+    }
+
+
+def _reap_state(st, now):
+    """Drop expired leases and stale queue tickets (caller holds mutex)."""
+    lanes = st.setdefault("lanes", {})
+    last = st.setdefault("last", {})
+    for key in list(lanes.keys()):
+        rec = lanes.get(key)
+        if not isinstance(rec, dict) or not rec.get("owner"):
+            lanes.pop(key, None)
+            continue
+        if _float(rec.get("expires_at")) <= now:
+            last[key] = {
+                "owner": rec.get("owner") or "",
+                "purpose": rec.get("purpose") or "",
+                "released_at": now,
+                "reason": "expired",
+                "released_by": "expired",
+            }
+            lanes.pop(key, None)
+    queues = st.setdefault("queues", {})
+    for key in list(queues.keys()):
+        q = queues.get(key)
+        if not isinstance(q, list):
+            queues[key] = []
+            continue
+        q2 = []
+        seen = set()
+        for t in q:
+            if not isinstance(t, dict):
+                continue
+            if now - _float(t.get("last_seen") or t.get("enqueued_at")) > WAITER_STALE:
+                continue
+            tk = t.get("ticket")
+            if tk in seen:
+                continue
+            seen.add(tk)
+            q2.append(t)
+        queues[key] = q2
+
+
+def _lane_status_locked(st, instance, now):
+    key = str(int(instance))
+    rec = st.get("lanes", {}).get(key)
+    q = st.get("queues", {}).get(key) or []
+    busy = isinstance(rec, dict) and bool(rec.get("owner")) and _float(rec.get("expires_at")) > now
+    return {
+        "instance": int(instance),
+        "state": "busy" if busy else "free",
+        "holder": _lease_public(rec, now) if busy else None,
+        "last": _last_public(st.get("last", {}).get(key)),
+        "queue": _queue_public(q, now),
+    }
+
+
+def _check_instance_lane(instance, cfg=None):
+    cfg = cfg or read_lane_config()
+    if int(instance) not in cfg["lanes"]:
+        raise LeaseError(
+            "实例 %d 不在排队车道里（当前车道: %s）。新增实例/改车道是全局变更，先和用户确认并改 %s 的 lanes。"
+            % (int(instance), ", ".join(str(x) for x in cfg["lanes"]), _config_path()),
+            extra={"lanes": cfg["lanes"], "config": _config_path()},
+        )
+    return cfg
+
+
+def _resolve_instance(args, required=True):
+    inst = getattr(args, "instance", None)
+    if inst is None:
+        env = os.environ.get("MUMU_INSTANCE")
+        if env not in (None, ""):
+            try:
+                inst = int(str(env).strip())
+            except ValueError:
+                raise LeaseError("MUMU_INSTANCE 不是整数: %r" % env)
+    if inst is None:
+        if required:
+            lanes = read_lane_config()["lanes"]
+            raise LeaseError(
+                "缺少实例号：每条命令都要显式传 -v <实例号>（当前车道: %s；也可设 MUMU_INSTANCE），不会默认落到实例 0。"
+                % ", ".join(str(x) for x in lanes),
+                extra={"lanes": lanes}, code=2)
+        return None
+    return int(inst)
+
+
+def _resolve_owner(args, required=True, allow_auto=False):
+    o = (getattr(args, "owner", None) or os.environ.get("MUMU_AGENT")
+         or os.environ.get("OPENCODE_SESSION_ID") or "")
+    o = str(o).strip()
+    if o:
+        return o
+    if allow_auto:
+        return "auto-%d" % os.getpid()
+    if required:
+        raise LeaseError(
+            "缺少占用者标识：传 --owner <唯一标识>，或设环境变量 MUMU_AGENT（opencode 会自动用 OPENCODE_SESSION_ID）。"
+            "同一会话的所有命令保持一致。")
+    return ""
+
+
+def _busy_error(instance, status, auto=False):
+    holder = status.get("holder")
+    q = status.get("queue") or []
+    if holder:
+        msg = ("实例 %d 正被 %s 占用（用途：%s；已用 %ss；剩余 %ss；排队 %d 人）。"
+               % (int(instance), holder.get("owner"), holder.get("purpose") or "-",
+                  int(holder.get("elapsed_s") or 0), int(holder.get("remaining_s") or 0), len(q)))
+        if auto:
+            msg += " 本次拿不到租约：可加 --wait <秒> 排队，或先用 `lease status` 看现场。"
+        else:
+            msg += (" 等对方 `lease release` 或用 `lease status` 看现场；排队：`lease acquire -v %d --owner <你的标识>"
+                    " --purpose \"...\" --wait <秒>`。" % int(instance))
+    else:
+        msg = "实例 %d 当前空闲" % int(instance)
+        if q:
+            msg += "，但已有 %d 人排队（队首：%s）" % (len(q), q[0].get("owner"))
+        msg += "。"
+        if auto:
+            msg += " 可加 `--wait <秒>` 排队等空位。"
+        else:
+            msg += (" 请先占道：`lease acquire -v %d --owner <你的标识> --purpose \"...\"`"
+                    "（run/record 会自动占道）。" % int(instance))
+    return LeaseError(msg, extra={"lane": status, "lane_dir": lane_dir(), "instance": int(instance)})
+
+
+def lease_acquire(instance, owner, purpose="", ttl=None, wait=0.0, auto=False, progress=True):
+    """Acquire (or queue for) the lane lease of `instance`.
+
+    auto=False: interactive/session lease (`lease acquire`). It persists after
+      the CLI exits, TTL defaults to config default_ttl, and re-acquiring as
+      the same owner is idempotent (refreshes expiry/purpose).
+    auto=True:  used by `run`/`record`. If the caller already owns the lane the
+      existing lease is reused ("hold", this process will not release it);
+      otherwise a temporary lease is acquired ("acquired") and the caller
+      releases it in finally. TTL defaults to AUTO_LEASE_TTL.
+    wait>0: queue FIFO up to `wait` seconds, printing progress to stderr.
+    """
+    cfg = _check_instance_lane(instance)
+    if ttl is None:
+        ttl = AUTO_LEASE_TTL if auto else cfg["default_ttl"]
+    ttl = float(ttl)
+    if ttl <= 0:
+        raise LeaseError("--ttl 必须 > 0")
+    wait = max(0.0, float(wait or 0.0))
+    key = str(int(instance))
+    ticket = uuid.uuid4().hex
+    t0 = time.time()
+    deadline = t0 + wait
+    in_queue = False
+    last_sig = None
+    last_note_t = 0.0
+    while True:
+        now = time.time()
+        outcome = None
+        lane_pub = None
+        position = None
+        queue_len = 0
+        with _state_mutex():
+            _ensure_config_file()
+            st = _read_state()
+            _reap_state(st, now)
+            lanes = st.setdefault("lanes", {})
+            queues = st.setdefault("queues", {})
+            lane = lanes.get(key)
+            if not isinstance(lane, dict) or not lane.get("owner"):
+                lane = None
+            q = queues.get(key)
+            if not isinstance(q, list):
+                q = []
+                queues[key] = q
+            # Reuse an existing lease of the same owner when:
+            #  - auto (run/record): only a session lease (auto=False) is
+            #    reused; another auto task of the same owner still queues;
+            #  - interactive (lease acquire): any lease of this owner is
+            #    refreshed and becomes a session lease (auto=False).
+            if lane and lane.get("owner") == owner and (not auto or not lane.get("auto")):
+                q[:] = [t for t in q if not (isinstance(t, dict) and t.get("ticket") == ticket)]
+                if auto:
+                    # Reuse the caller's session lease; extend it by its own
+                    # TTL atomically so it cannot expire while this run/record
+                    # starts up, then let the heartbeat keep renewing it.
+                    old_exp = _float(lane.get("expires_at"))
+                    old_ttl = _float(lane.get("ttl"), DEFAULT_LEASE_TTL)
+                    lane = dict(lane)
+                    lane["expires_at"] = max(old_exp, now + old_ttl)
+                    lane["renewed_at"] = now
+                    lanes[key] = lane
+                    _write_state(st)
+                    outcome = ("hold", dict(lane))
+                else:
+                    old_exp = _float(lane.get("expires_at"))
+                    old_ttl = _float(lane.get("ttl"))
+                    if purpose:
+                        lane["purpose"] = purpose
+                    # A session lease takes over an auto lease of the same
+                    # owner: the finishing run/record must not release it.
+                    lane["auto"] = False
+                    lane["ttl"] = max(old_ttl, ttl)
+                    lane["expires_at"] = max(old_exp, now + ttl)
+                    lane["renewed_at"] = now
+                    lanes[key] = lane
+                    _write_state(st)
+                    outcome = ("already_held", dict(lane))
+            else:
+                if not in_queue:
+                    q.append({
+                        "ticket": ticket, "owner": owner, "purpose": purpose or "",
+                        "pid": os.getpid(), "host": socket.gethostname(),
+                        "enqueued_at": now, "last_seen": now,
+                    })
+                    in_queue = True
+                else:
+                    found = False
+                    for t in q:
+                        if isinstance(t, dict) and t.get("ticket") == ticket:
+                            t["last_seen"] = now
+                            if purpose:
+                                t["purpose"] = purpose
+                            found = True
+                            break
+                    if not found:
+                        q.append({
+                            "ticket": ticket, "owner": owner, "purpose": purpose or "",
+                            "pid": os.getpid(), "host": socket.gethostname(),
+                            "enqueued_at": now, "last_seen": now,
+                        })
+                head = q[0] if q else None
+                if lane is None and isinstance(head, dict) and head.get("ticket") == ticket:
+                    q.pop(0)
+                    rec = {
+                        "owner": owner, "purpose": purpose or "",
+                        "pid": os.getpid(), "host": socket.gethostname(),
+                        "acquired_at": now, "renewed_at": now,
+                        "expires_at": now + ttl, "ttl": ttl,
+                        "auto": bool(auto),
+                    }
+                    lanes[key] = rec
+                    _write_state(st)
+                    outcome = ("acquired", rec)
+                else:
+                    _write_state(st)
+                    lane_pub = _lane_status_locked(st, instance, now)
+                    queue_len = len(q)
+                    for i, t in enumerate(q):
+                        if isinstance(t, dict) and t.get("ticket") == ticket:
+                            position = i + 1
+                            break
+        if outcome is not None:
+            kind, rec = outcome
+            res = {
+                "ok": True,
+                "acquired": True,
+                "mode": kind,                       # acquired | already_held | hold
+                "already_held": kind in ("already_held", "hold"),
+                "auto": bool(auto),
+                "instance": int(instance),
+                "owner": owner,
+                "lease": _lease_public(rec, time.time()),
+                "waited_s": round(max(0.0, time.time() - t0), 2),
+                "lane_dir": lane_dir(),
+            }
+            try:
+                with _state_mutex():
+                    st2 = _read_state()
+                    _reap_state(st2, time.time())
+                    res["lane"] = _lane_status_locked(st2, instance, time.time())
+            except Exception:
+                res["lane"] = None
+            return res
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            with _state_mutex():
+                st = _read_state()
+                _reap_state(st, time.time())
+                q = st.setdefault("queues", {}).setdefault(key, [])
+                if isinstance(q, list):
+                    q[:] = [t for t in q if not (isinstance(t, dict) and t.get("ticket") == ticket)]
+                _write_state(st)
+                snap = _lane_status_locked(st, instance, time.time())
+            raise _busy_error(instance, snap, auto=auto)
+        if progress:
+            now2 = time.time()
+            holder = (lane_pub or {}).get("holder")
+            if holder:
+                note = ("[lane %d] 排队等待：%s 正占用（用途：%s；剩余 %ss）；你的位置 %s/%s；最多再等 %ss"
+                        % (int(instance), holder.get("owner"), holder.get("purpose") or "-",
+                           int(holder.get("remaining_s") or 0),
+                           position if position is not None else "?", queue_len,
+                           int(max(0, remaining))))
+            else:
+                ahead = max(0, (queue_len - 1)) if queue_len else 0
+                note = ("[lane %d] 排队等待：前面还有 %d 人；最多再等 %ss"
+                        % (int(instance), ahead, int(max(0, remaining))))
+            sig = (holder.get("owner") if holder else None, position, queue_len)
+            if sig != last_sig or now2 - last_note_t >= 15.0:
+                last_sig = sig
+                last_note_t = now2
+                try:
+                    sys.stderr.write(note + "\n")
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+        time.sleep(max(0.05, min(WAIT_POLL, remaining)))
+
+
+def lease_renew(instance, owner, ttl=None):
+    cfg = _check_instance_lane(instance)
+    key = str(int(instance))
+    with _state_mutex():
+        _ensure_config_file()
+        now = time.time()
+        st = _read_state()
+        _reap_state(st, now)
+        lane = st.get("lanes", {}).get(key)
+        if not isinstance(lane, dict) or not lane.get("owner"):
+            _write_state(st)
+            raise LeaseError(
+                "实例 %d 的租约不存在或已过期，不能续租；请重新 lease acquire。" % int(instance),
+                extra={"lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir()},
+                lost=True)
+        if lane.get("owner") != owner:
+            _write_state(st)
+            raise LeaseError(
+                "不能续租实例 %d：租约属于 %s，不属于 %s。" % (int(instance), lane.get("owner"), owner),
+                extra={"lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir()},
+                lost=True)
+        new_ttl = float(ttl) if ttl else _float(lane.get("ttl"), cfg["default_ttl"])
+        if new_ttl <= 0:
+            raise LeaseError("--ttl 必须 > 0")
+        lane["ttl"] = new_ttl
+        lane["expires_at"] = now + new_ttl
+        lane["renewed_at"] = now
+        st["lanes"][key] = lane
+        _write_state(st)
+        return {
+            "ok": True, "renewed": True, "instance": int(instance), "owner": owner,
+            "lease": _lease_public(lane, now), "lane_dir": lane_dir(),
+        }
+
+
+def lease_release(instance, owner, force=False, only_auto=False):
+    _check_instance_lane(instance)
+    key = str(int(instance))
+    with _state_mutex():
+        _ensure_config_file()
+        now = time.time()
+        st = _read_state()
+        _reap_state(st, now)
+        lane = st.get("lanes", {}).get(key)
+        if not isinstance(lane, dict) or not lane.get("owner"):
+            q = st.get("queues", {}).get(key)
+            if isinstance(q, list) and owner:
+                q[:] = [t for t in q if not (isinstance(t, dict) and t.get("owner") == owner)]
+            _write_state(st)
+            return {
+                "ok": True, "released": False, "already_free": True, "instance": int(instance),
+                "lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir(),
+            }
+        if only_auto and lane.get("owner") == owner and not lane.get("auto"):
+            # Same owner upgraded the auto lease to a session lease while
+            # run/record was still running: keep the session lease.
+            _write_state(st)
+            return {
+                "ok": True, "released": False, "already_free": False, "kept": True,
+                "reason": "lease is a session lease (not auto); kept", "instance": int(instance),
+                "lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir(),
+            }
+        if lane.get("owner") != owner and not force:
+            _write_state(st)
+            raise LeaseError(
+                "不能释放实例 %d：租约属于 %s（用途：%s），不属于 %s；"
+                "如确认对方已退出，可用 `lease release -v %d --force`。"
+                % (int(instance), lane.get("owner"), lane.get("purpose") or "-", owner or "-", int(instance)),
+                extra={"lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir()})
+        prev = _lease_public(lane, now)
+        forced = bool(force and lane.get("owner") != owner)
+        st.setdefault("last", {})[key] = {
+            "owner": lane.get("owner") or "",
+            "purpose": lane.get("purpose") or "",
+            "released_at": now,
+            "reason": "force" if forced else "released",
+            "released_by": owner or ("force@" + socket.gethostname()),
+        }
+        st["lanes"].pop(key, None)
+        _write_state(st)
+        return {
+            "ok": True, "released": True, "already_free": False, "forced": forced,
+            "instance": int(instance), "owner": owner, "previous": prev,
+            "lane": _lane_status_locked(st, instance, now), "lane_dir": lane_dir(),
+        }
+
+
+def lease_status_all():
+    with _state_mutex():
+        _ensure_config_file()
+        now = time.time()
+        st = _read_state()
+        _reap_state(st, now)
+        _write_state(st)
+        cfg = read_lane_config()
+        return {
+            "ok": True, "now": now, "now_local": _fmt_ts(now), "lane_dir": lane_dir(),
+            "config": cfg, "lanes": [_lane_status_locked(st, i, now) for i in cfg["lanes"]],
+        }
+
+
+class LeaseHeartbeat:
+    """Renew this process's lane lease in the background while a command runs."""
+
+    def __init__(self, instance, owner, ttl):
+        self.instance = int(instance)
+        self.owner = owner
+        self.ttl = float(ttl)
+        self.interval = max(2.0, min(30.0, self.ttl / 3.0))
+        self.stop_ev = threading.Event()
+        self.thread = None
+        self.lost = False
+        self.err = ""
+
+    def start(self):
+        if self.thread is not None:
+            return
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        # Renew immediately (a session lease reused by run/record may have
+        # little TTL left), then on every interval until stopped.
+        while True:
+            if self.stop_ev.is_set():
+                return
+            try:
+                lease_renew(self.instance, self.owner, self.ttl)
+            except LeaseError as e:
+                if e.lost:
+                    self.lost = True
+                    break
+                self.err = str(e)
+            except Exception as e:
+                self.err = str(e)
+            if self.stop_ev.wait(self.interval):
+                return
+
+    def stop(self):
+        self.stop_ev.set()
+        t = self.thread
+        self.thread = None
+        if t is not None:
+            t.join(timeout=5.0)
+
+
+def require_lane_owner(instance, owner):
+    """Single-step commands: lane must already be leased by `owner`."""
+    _check_instance_lane(instance)
+    key = str(int(instance))
+    now = time.time()
+    with _state_mutex():
+        st = _read_state()
+        _reap_state(st, now)
+        lane = st.get("lanes", {}).get(key)
+        status = _lane_status_locked(st, instance, now)
+        ok = (isinstance(lane, dict) and lane.get("owner") == owner
+              and not lane.get("auto") and _float(lane.get("expires_at")) > now)
+        if ok:
+            # Renew the session lease on every command that uses it.
+            ttl = _float(lane.get("ttl"), DEFAULT_LEASE_TTL)
+            lane = dict(lane)
+            lane["expires_at"] = max(_float(lane.get("expires_at")), now + ttl)
+            lane["renewed_at"] = now
+            st["lanes"][key] = lane
+            _write_state(st)
+            return _lease_public(lane, now)
+        _write_state(st)
+    raise _busy_error(instance, status, auto=False)
+
+
+def _safe_release(instance, owner):
+    try:
+        lease_release(instance, owner, force=False, only_auto=True)
+    except Exception as e:
+        try:
+            sys.stderr.write("[lane %s] 自动释放租约失败：%s（租约会按 TTL 自动过期）\n" % (instance, e))
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+def cmd_lease(args):
+    op = args.lease_op
+    if op == "status":
+        emit(lease_status_all())
+    inst = _resolve_instance(args, required=True)
+    _check_instance_lane(inst)
+    if op == "acquire":
+        owner = _resolve_owner(args, required=True)
+        purpose = (getattr(args, "purpose", None) or "").strip()
+        res = lease_acquire(inst, owner, purpose, ttl=getattr(args, "ttl", None),
+                            wait=getattr(args, "wait", 0.0) or 0.0, auto=False)
+        emit(res)
+    if op == "renew":
+        owner = _resolve_owner(args, required=True)
+        emit(lease_renew(inst, owner, ttl=getattr(args, "ttl", None)))
+    if op == "release":
+        force = bool(getattr(args, "force", False))
+        owner = _resolve_owner(args, required=not force)
+        emit(lease_release(inst, owner, force=force))
+
+
 def add_global(p, sub=False):
     # Subparsers must use SUPPRESS so a global option given before the
     # subcommand (e.g. `mumu.py -v 1 shot a.png`) is not reset to default.
-    kw = {"default": argparse.SUPPRESS} if sub else {}
-    if not sub:
-        kw["default"] = 0
-    p.add_argument("-v", "--instance", type=int, help="MuMu instance index (default 0)", **kw)
+    kw = {"default": argparse.SUPPRESS} if sub else {"default": None}
+    p.add_argument("-v", "--instance", type=int,
+                   help="MuMu lane instance index (REQUIRED; or env MUMU_INSTANCE; lanes from lane config)",
+                   **kw)
     kw = {"default": argparse.SUPPRESS} if sub else {"default": None}
     p.add_argument("--adb", help="adb.exe override (also MUMU_ADB env)", **kw)
     kw = {"default": argparse.SUPPRESS} if sub else {"default": False}
     p.add_argument("--no-launch", action="store_true", help="fail instead of launching a stopped instance", **kw)
+    kw = {"default": argparse.SUPPRESS} if sub else {"default": None}
+    p.add_argument("--owner", help="agent/session id holding the lane lease (or env MUMU_AGENT / OPENCODE_SESSION_ID)",
+                   **kw)
+    p.add_argument("--purpose", help="short reason shown in `lease status` and queue messages", **kw)
+    kw = {"default": argparse.SUPPRESS} if sub else {"default": 0.0}
+    p.add_argument("--wait", type=float,
+                   help="seconds to wait in the lane FIFO queue when busy (lease acquire / run / record)", **kw)
+    kw = {"default": argparse.SUPPRESS} if sub else {"default": None}
+    p.add_argument("--ttl", type=float,
+                   help="lease TTL seconds (session default config default_ttl; run/record default 120)", **kw)
 
 
 # --------------------------------------------------------------------------
@@ -1270,8 +2080,23 @@ def cmd_run(args):
     name = sc.get("name") or os.path.splitext(os.path.basename(args.scenario))[0]
     slug = re.sub(r"[^\w.-]+", "_", name).strip("_") or "run"
     ts = time.strftime("%Y%m%d-%H%M%S")
-    out = os.path.abspath(args.out or os.path.join("evidence", "%s-%s" % (ts, slug)))
-    os.makedirs(out, exist_ok=True)
+    if args.out:
+        out = os.path.abspath(args.out)
+        os.makedirs(out, exist_ok=True)
+    else:
+        base = os.path.abspath(os.path.join("evidence", "%s-%s" % (ts, slug)))
+        cands = [base, "%s-p%d" % (base, os.getpid())]
+        cands += ["%s-p%d-%d" % (base, os.getpid(), n) for n in range(1, 20)]
+        out = None
+        for cand in cands:
+            try:
+                os.makedirs(cand, exist_ok=False)
+                out = cand
+                break
+            except FileExistsError:
+                continue
+        if out is None:
+            die("cannot create unique evidence dir under %s" % os.path.dirname(base))
     try:
         dev, info = ensure_device(args.instance)
     except Exception as e:
@@ -1375,7 +2200,8 @@ def cmd_run(args):
     md.append("# 实机验证记录：%s" % name)
     md.append("")
     md.append("- 时间：%s" % ts)
-    md.append("- 设备：%s（MuMu 实例 %s）" % (dev, args.instance))
+    md.append("- 设备：%s（MuMu 实例 %s；占用者 %s）" % (
+        dev, args.instance, getattr(args, "owner", "") or "-"))
     if sc.get("package"):
         md.append("- 目标 App：`%s`%s" % (
             sc["package"], (" / `%s`" % sc["activity"]) if sc.get("activity") else ""))
@@ -1429,7 +2255,9 @@ def cmd_run(args):
 # --------------------------------------------------------------------------
 
 def build_parser():
-    p = argparse.ArgumentParser(prog="mumu.py", description="Drive MuMu emulator: ensure/shot/ui/tap/type/wait/record/logs")
+    p = argparse.ArgumentParser(
+        prog="mumu.py",
+        description="Drive MuMu emulator: lease/lanes + ensure/shot/ui/tap/type/wait/record/logs/run")
     add_global(p)
     sub = p.add_subparsers(dest="command")
 
@@ -1439,7 +2267,14 @@ def build_parser():
         sp.set_defaults(func=fn)
         return sp
 
-    add("doctor", cmd_doctor, "check MuMu/adb/ffmpeg/instance/screen (read-only)")
+    sp = add("lease", cmd_lease,
+             "multi-agent lane lease/queue: status | acquire | renew | release (state dir: "
+             "MUMU_LANE_DIR, default F:\\agent-workbench\\Workbench\\mumu-lanes)")
+    sp.add_argument("lease_op", choices=["status", "acquire", "renew", "release"])
+    sp.add_argument("--force", action="store_true",
+                    help="release: force free the lane (only when the holder is confirmed gone)")
+
+    add("doctor", cmd_doctor, "check MuMu/adb/ffmpeg/instance/screen (read-only; needs your lane lease)")
     sp = add("ensure", cmd_ensure, "launch instance if needed and connect adb")
     sp.add_argument("--timeout", type=int, default=240)
     sp.add_argument("--check-ui", action="store_true")
@@ -1519,7 +2354,52 @@ def main():
         return
     if getattr(args, "adb", None):
         _CACHE["adb_override"] = args.adb
-    args.func(args)
+    try:
+        if args.command == "lease":
+            args.func(args)
+            return
+        inst = _resolve_instance(args, required=True)
+        args.instance = inst
+        _check_instance_lane(inst)
+        if args.command in ("run", "record"):
+            owner = _resolve_owner(args, required=False, allow_auto=True)
+            args.owner = owner
+            purpose = (getattr(args, "purpose", None) or "").strip()
+            if not purpose:
+                if args.command == "run":
+                    try:
+                        with open(args.scenario, encoding="utf-8") as f:
+                            sc = json.load(f)
+                        purpose = str(sc.get("name") or "").strip()
+                    except Exception:
+                        purpose = ""
+                    if not purpose:
+                        purpose = os.path.splitext(os.path.basename(args.scenario))[0]
+                else:
+                    purpose = "record %s" % os.path.basename(args.out)
+            res = lease_acquire(inst, owner, purpose, ttl=getattr(args, "ttl", None),
+                                wait=getattr(args, "wait", 0.0) or 0.0, auto=True)
+            hold_only = bool(res.get("already_held"))
+            hb = LeaseHeartbeat(inst, owner, res["lease"].get("ttl") or AUTO_LEASE_TTL)
+            hb.start()
+            try:
+                args.func(args)
+            finally:
+                hb.stop()
+                if not hold_only:
+                    _safe_release(inst, owner)
+            return
+        owner = _resolve_owner(args, required=True)
+        args.owner = owner
+        lease_pub = require_lane_owner(inst, owner)
+        hb = LeaseHeartbeat(inst, owner, lease_pub.get("ttl") or DEFAULT_LEASE_TTL)
+        hb.start()
+        try:
+            args.func(args)
+        finally:
+            hb.stop()
+    except LeaseError as e:
+        die(str(e), getattr(e, "code", 3), getattr(e, "extra", None) or None)
 
 
 if __name__ == "__main__":
